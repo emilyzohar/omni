@@ -1,0 +1,885 @@
+diff --git a/app.js b/app.js
+--- a/app.js
++++ b/app.js
+@@ -1,4 +1,5 @@
++import { installWrapped } from './wrapped-ui.js';
+ import { mergeCloudState, recoverCloudState } from './cloud-merge.js';
+ import { disableReleasePush } from './release-push.js';
+ import { TrackerAPI } from './api.js?v=omni-clean-108';
+ import { API_CONFIG } from './config.js?v=omni-clean-108';
+@@ -183,8 +184,9 @@
+ const attachmentCoverObjectUrls = new Map();
+ 
+ 
+ const state = {
++  wrapped: {},
+   items: loadJSON(ITEMS_KEY, []),
+   settings: API_CONFIG,
+   cache: loadJSON(CACHE_KEY, {}),
+   customTypes: loadJSON(CUSTOM_TYPES_KEY, []),
+@@ -613,11 +615,11 @@
+   els.authForm?.addEventListener('submit', handleAuthSubmit);
+   els.continueLocalButton?.addEventListener('click', async () => {
+     localOnlyMode = true;
+     await hydrateLargeLocalState();
++    state.wrapped = await loadLargeState('wrapped:local').catch(() => ({})) || {};
+     unlockApp();
+     startAppOnce();
+-    loadLargeState(`sync-recovery:${user.id}`).then(backup => { if (backup && currentUser?.id === user.id) showSyncRecoveryBackup(backup); }).catch(console.warn);
+   });
+   els.signOutButton?.addEventListener('click', handleSignOut);
+ }
+ 
+@@ -1516,8 +1518,31 @@
+   }
+   state.calendarWeekStart = startOfWeek(now);
+ 
+   bindEvents();
++  installWrapped({
++    getData: () => ({ items: state.items, history: state.history }),
++    getSaved: () => state.wrapped,
++    save: async (year, patch) => {
++      const previous = state.wrapped;
++      const prior = previous[year] || {};
++      const next = { ...prior };
++      if (patch.archive !== undefined) next.archive = patch.archive;
++      if (patch.quizType) next.quizzes = { ...(prior.quizzes || {}), [patch.quizType]: patch.quiz };
++      state.wrapped = { ...previous, [year]: next };
++      try {
++        if (localOnlyMode || !currentUser) await saveLargeState('wrapped:local', state.wrapped);
++        else {
++          const backupWrite = saveLargeState(`wrapped:${currentUser.id}`, state.wrapped).catch(error => console.warn('Could not back up Wrapped:', error));
++          scheduleCloudSync();
++          await Promise.all([profileCacheWrite, backupWrite]);
++        }
++      } catch (error) {
++        state.wrapped = previous;
++        throw error;
++      }
++    }
++  });
+   document.addEventListener('omni:add-content', () => {
+     if (!document.body.classList.contains('auth-locked')) openItemModal('', document.body.dataset.appView === 'upnext' ? 'upnext' : 'library');
+   });
+   notifiedQueueSnapshot = new Set(state.items.filter(item => getQueueStatus(item) === 'upnext').map(item => item.id));
+@@ -4456,9 +4481,10 @@
+     image: TrackerAPI.tmdbImage(episode.still_path) || item.image || '',
+     provider: item.provider,
+     providerId: item.providerId,
+     seasonNumber,
+-    episodeNumber
++    episodeNumber,
++    runtimeMinutes: Number(episode.runtime || 0)
+   };
+ }
+ 
+ function isTVEpisodeLogged(item, seasonNumber, episodeNumber) {
+@@ -17586,8 +17612,9 @@
+ 
+ function buildCloudState() {
+   return {
+     version: CLOUD_STATE_VERSION,
++    wrapped: state.wrapped,
+     items: state.items,
+     history: state.history,
+     customTypes: state.customTypes,
+     albums: state.albums,
+@@ -17604,8 +17631,9 @@
+ }
+ 
+ function hasMeaningfulLocalState(snapshot = buildCloudState()) {
+   return Boolean(
++    Object.keys(snapshot.wrapped || {}).length ||
+     snapshot.items?.length ||
+     snapshot.history?.length ||
+     snapshot.customTypes?.length ||
+     snapshot.albums?.length ||
+@@ -17620,8 +17648,15 @@
+   );
+ }
+ 
+ async function persistCloudStateLocally(snapshot) {
++  // Account-scoped backup protects saved years locally if a legacy app build
++  // writes a cloud snapshot that predates the Wrapped field.
++  const wrapCacheKey = currentUser?.id ? `wrapped:${currentUser.id}` : null;
++  state.wrapped = snapshot?.wrapped && typeof snapshot.wrapped === 'object' && !Array.isArray(snapshot.wrapped)
++    ? snapshot.wrapped
++    : (wrapCacheKey ? await loadLargeState(wrapCacheKey).catch(() => null) : null) || {};
++  if (wrapCacheKey) await saveLargeState(wrapCacheKey, state.wrapped).catch(error => console.warn('Could not cache Wrapped:', error));
+   state.items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+   state.history = Array.isArray(snapshot?.history) ? snapshot.history : [];
+   state.customTypes = Array.isArray(snapshot?.customTypes) ? snapshot.customTypes : [];
+   state.albums = Array.isArray(snapshot?.albums) ? snapshot.albums : [];
+@@ -17838,8 +17873,9 @@
+   } finally { cloudRefreshBusy = false; }
+ }
+ 
+ function clearLocalSyncedState() {
++  state.wrapped = {};
+   [ITEMS_KEY, HISTORY_KEY, CUSTOM_TYPES_KEY, ALBUMS_KEY, TYPE_USAGE_KEY, PHOTO_UPLOAD_LOG_KEY, DISCOVER_PREFS_KEY, STICKER_PREFS_KEY, STREAK_PREFS_KEY, LIBRARY_PREFS_KEY].forEach(key => {
+     localStorage.removeItem(key);
+   });
+   deleteLargeState(HISTORY_IDB_KEY).catch(() => {});
+diff --git a/cloud-merge.js b/cloud-merge.js
+--- a/cloud-merge.js
++++ b/cloud-merge.js
+@@ -18,9 +18,27 @@
+       }));
+     }
+     return l;
+   }
+-  return merge(base,local,remote);
++  const result=merge(base,local,remote);
++  // Wrapped has independent year/category keys. Treat missing containers as
++  // empty on first use; archive and quiz payloads are atomic JSON strings.
++  if (local?.wrapped || remote?.wrapped || base?.wrapped) {
++    const b=base?.wrapped||{}, l=local?.wrapped||b, r=remote?.wrapped||b;
++    const wrapped={};
++    for(const year of new Set([...Object.keys(b),...Object.keys(l),...Object.keys(r)])){
++      const by=b[year]||{}, ly=l[year]||by, ry=r[year]||by;
++      const next={};
++      const archive=merge(by.archive,ly.archive,ry.archive);
++      if(archive!==undefined)next.archive=archive;
++      const bq=by.quizzes||{}, lq=ly.quizzes||{}, rq=ry.quizzes||{};
++      const quizzes=merge(bq,lq,rq);
++      if(Object.keys(quizzes).length)next.quizzes=quizzes;
++      wrapped[year]=next;
++    }
++    result.wrapped=wrapped;
++  }
++  return result;
+ }
+ 
+ // Legacy caches have no common ancestor. Recover conservatively: retain both
+ // devices' records; local values win conflicts, while remote-only fields survive.
+diff --git a/index.html b/index.html
+--- a/index.html
++++ b/index.html
+@@ -15,8 +15,9 @@
+   </style>
+   <title>Omni</title>
+   <link rel="stylesheet" href="style.css" />
+   <link rel="stylesheet" href="ui.css" />
++  <link rel="stylesheet" href="wrapped.css" />
+       <link rel="stylesheet" href="app-shell.css" />
+ <script type="importmap">{"imports": {"@supabase/supabase-js": "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.52.1/+esm", "@capacitor/core": "https://cdn.jsdelivr.net/npm/@capacitor/core@8.5.2/+esm", "@capacitor/app": "https://cdn.jsdelivr.net/npm/@capacitor/app@8/+esm", "@capacitor/browser": "https://cdn.jsdelivr.net/npm/@capacitor/browser@8/+esm"}}</script>
+ <link rel="manifest" href="/omni/manifest.webmanifest">
+ <link rel="apple-touch-icon" href="/omni/icons/icon-192.png">
+@@ -74,8 +75,9 @@
+       <div class="shell upnext-shell">
+         <div class="section-title-row compact-title-row queue-title-row">
+           <div>
+             <h1 id="queueHeading">Up Next</h1>
++            <button type="button" class="omni-wrap-entry" data-open-wrapped>Yearly Wrapped</button>
+           </div>
+           <div class="queue-header-controls">
+             <div class="queue-tabs" role="tablist" aria-label="Queue">
+               <button class="queue-tab is-active" type="button" data-queue-tab="upnext" role="tab" aria-selected="true">Up Next</button>
+diff --git a/404.html b/404.html
+--- a/404.html
++++ b/404.html
+@@ -15,8 +15,9 @@
+   </style>
+   <title>Omni</title>
+   <link rel="stylesheet" href="style.css" />
+   <link rel="stylesheet" href="ui.css" />
++  <link rel="stylesheet" href="wrapped.css" />
+       <link rel="stylesheet" href="app-shell.css" />
+ <script type="importmap">{"imports": {"@supabase/supabase-js": "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.52.1/+esm", "@capacitor/core": "https://cdn.jsdelivr.net/npm/@capacitor/core@8.5.2/+esm", "@capacitor/app": "https://cdn.jsdelivr.net/npm/@capacitor/app@8/+esm", "@capacitor/browser": "https://cdn.jsdelivr.net/npm/@capacitor/browser@8/+esm"}}</script>
+ <link rel="manifest" href="/omni/manifest.webmanifest">
+ <link rel="apple-touch-icon" href="/omni/icons/icon-192.png">
+@@ -74,8 +75,9 @@
+       <div class="shell upnext-shell">
+         <div class="section-title-row compact-title-row queue-title-row">
+           <div>
+             <h1 id="queueHeading">Up Next</h1>
++            <button type="button" class="omni-wrap-entry" data-open-wrapped>Yearly Wrapped</button>
+           </div>
+           <div class="queue-header-controls">
+             <div class="queue-tabs" role="tablist" aria-label="Queue">
+               <button class="queue-tab is-active" type="button" data-queue-tab="upnext" role="tab" aria-selected="true">Up Next</button>
+diff --git a/library.html b/library.html
+--- a/library.html
++++ b/library.html
+@@ -15,8 +15,9 @@
+   </style>
+   <title>Library · Omni</title>
+   <link rel="stylesheet" href="style.css" />
+   <link rel="stylesheet" href="ui.css" />
++  <link rel="stylesheet" href="wrapped.css" />
+       <link rel="stylesheet" href="app-shell.css" />
+ <script type="importmap">{"imports": {"@supabase/supabase-js": "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.52.1/+esm", "@capacitor/core": "https://cdn.jsdelivr.net/npm/@capacitor/core@8.5.2/+esm", "@capacitor/app": "https://cdn.jsdelivr.net/npm/@capacitor/app@8/+esm", "@capacitor/browser": "https://cdn.jsdelivr.net/npm/@capacitor/browser@8/+esm"}}</script>
+ <link rel="manifest" href="/omni/manifest.webmanifest">
+ <link rel="apple-touch-icon" href="/omni/icons/icon-192.png">
+@@ -71,8 +72,9 @@
+ 
+   <main>
+     <section id="library" class="library-section">
+       <div class="shell">
++        <div class="ow-library-entry"><button type="button" class="omni-wrap-entry" data-open-wrapped>Yearly Wrapped</button></div>
+         <div class="library-heading">
+           <div class="library-title-block">
+             <h1>Library</h1>
+             <div class="library-folder-tabs" role="tablist" aria-label="Library folder">
+diff --git a/social.html b/social.html
+--- a/social.html
++++ b/social.html
+@@ -15,9 +15,9 @@
+   </style>
+   <title>Social · Omni</title>
+     
+ <script type="importmap">{"imports": {"@supabase/supabase-js": "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.52.1/+esm", "@capacitor/core": "https://cdn.jsdelivr.net/npm/@capacitor/core@8.5.2/+esm", "@capacitor/app": "https://cdn.jsdelivr.net/npm/@capacitor/app@8/+esm", "@capacitor/browser": "https://cdn.jsdelivr.net/npm/@capacitor/browser@8/+esm"}}</script>
+-  <link rel="stylesheet" href="style.css"><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="app-shell.css">
++  <link rel="stylesheet" href="style.css"><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="wrapped.css"><link rel="stylesheet" href="app-shell.css">
+ 
+ <link rel="manifest" href="/omni/manifest.webmanifest">
+ <link rel="apple-touch-icon" href="/omni/icons/icon-192.png">
+ <meta name="mobile-web-app-capable" content="yes">
+@@ -128,8 +128,9 @@
+     </section>
+   <section class="social-panel social-library-panel" data-social-panel="library" hidden>
+     <section id="library" class="library-section">
+       <div class="shell">
++        <div class="ow-library-entry"><button type="button" class="omni-wrap-entry" data-open-wrapped>Yearly Wrapped</button></div>
+         <div class="library-heading">
+           <div class="library-title-block">
+             <h1>Library</h1>
+             <div class="library-folder-tabs" role="tablist" aria-label="Library folder">
+diff --git a/sw.js b/sw.js
+--- a/sw.js
++++ b/sw.js
+@@ -1,6 +1,6 @@
+-const CACHE='omni-web-v6-sync-push';
+-const SHELL=['index.html','calendar.html','discover.html','social.html','library.html','style.css','ui.css','app-shell.css','app.js','ui.js','app-shell.js','api.js','config.js','supabase.js','runtime-config.js','notifications.js','release-push.js','release-watches.js','cloud-merge.js','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'].map(p=>new URL(p,self.registration.scope).href);
++const CACHE='omni-web-v7-yearly-wrapped';
++const SHELL=['index.html','calendar.html','discover.html','social.html','library.html','style.css','ui.css','app-shell.css','app.js','ui.js','app-shell.js','api.js','config.js','supabase.js','runtime-config.js','notifications.js','release-push.js','release-watches.js','cloud-merge.js','wrapped-core.js','wrapped-ui.js','wrapped.css','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'].map(p=>new URL(p,self.registration.scope).href);
+ self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting())));
+ self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>(k.startsWith('omni-shell-')||k.startsWith('omni-web-'))&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
+ self.addEventListener('fetch',e=>{
+  const u=new URL(e.request.url);u.search='';if(e.request.method!=='GET'||u.origin!==self.location.origin)return;
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -6,9 +6,9 @@
+   "scripts": {
+     "dev": "vite",
+     "build": "node apply-web-fix.mjs && vite build",
+     "preview": "vite preview",
+-    "test": "node tests/cloud-merge.mjs && node tests/social.cjs"
++    "test": "node tests/cloud-merge.mjs && node tests/social.cjs && node tests/wrapped.mjs && node tests/wrapped-ui.mjs"
+   },
+   "dependencies": {
+     "@supabase/supabase-js": "^2.57.0"
+   },
+diff --git a/wrapped-core.js b/wrapped-core.js
+new file mode 100644
+--- /dev/null
++++ b/wrapped-core.js
+@@ -0,0 +1,265 @@
++// Annual Wrapped: pure, deterministic analytics and preference ranking.
++export const WRAP_VERSION = 1;
++export const QUIZ_TYPES = { movie:'Movies', book:'Books', tv:'TV shows', restaurant:'Restaurants' };
++export const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
++const LABELS = {tv:'TV shows', movie:'Movies', book:'Books', restaurant:'Restaurants', recipe:'Recipes', food:'Food', game:'Games', 'video-game':'Video games', 'board-game':'Board games', music:'Music', artist:'Artists', song:'Songs', concert:'Concerts', event:'Events', activity:'Activities', class:'Classes', workout:'Workouts', shopping:'Shopping', youtube:'YouTube', reminder:'Reminders', place:'Places', other:'Other'};
++const text = v => String(v ?? '').trim();
++const key = v => text(v).toLowerCase();
++const positive = v => Number.isFinite(Number(v)) && Number(v)>0 ? Number(v) : 0;
++const list = v => Array.isArray(v) ? [...v] : v ? [v] : [];
++const day = v => {
++  const s = text(v);
++  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
++  const d = new Date(s+'T00:00:00Z');
++  return Number.isFinite(+d) && d.toISOString().slice(0,10)===s ? s : '';
++};
++export const localToday = () => { const d=new Date(); return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-'); };
++function source(item={}, record={}) {
++  const kind=record.kind;
++  if(kind==='episode-watched'||kind==='series-watched') return 'tv';
++  if(kind==='movie-watched') return 'movie';
++  if(kind==='book-finished'||kind==='book-reading-day') return 'book';
++  if(kind==='restaurant-visit') return 'restaurant';
++  if(kind==='recipe-tried') return 'recipe';
++  if(kind==='class-attended') return 'class';
++  if(kind==='reminder-completed') return 'reminder';
++  const s=key(record.sourceType||item.sourceType||record.type||item.type);
++  const sub=key(record.subcategory||item.subcategory);
++  if(s==='food' && ['restaurant','recipe'].includes(sub)) return sub;
++  if(s==='game' && ['board game','video game'].includes(sub)) return sub.replace(' ','-');
++  if(s==='music' && ['artist','song','concert'].includes(sub)) return sub;
++  if(record.kind==='youtube-completed' || record.provider==='youtube' || item.provider==='youtube') return 'youtube';
++  return s||'other';
++}
++function category(item, record, type) {
++  // Keep the user's custom display types (e.g. workouts backed by YouTube).
++  const display = text(record.typeLabel||item.typeLabel);
++  const raw = key(record.type||item.type);
++  if(type==='youtube' && raw && raw!=='youtube') return display||LABELS[raw]||raw;
++  if((type==='other'||!LABELS[type]) && display && key(display)!=='other') return display;
++  return LABELS[type]||display||type;
++}
++function identity(item, record, type) {
++  const provider=key(item.provider||record.provider);
++  const pid=text(item.providerId||record.providerId);
++  if(pid && provider && provider!=='manual') return type+':'+provider+':'+pid;
++  const title=type==='class' ? record.title : item.title||record.title;
++  if(type==='class' || (record.kind==='repeatable-log' && !['movie','book','tv','restaurant'].includes(type))) return type+':'+key(title||record.title);
++  return type+':'+text(item.id||record.sourceItemId||key(title)||record.id);
++}
++function genres(item,record) {
++  return [...new Set(list(item.genres?.length?item.genres:record.genres||item.raw?.genres||item.raw?.volumeInfo?.categories||item.eventMeta?.classifications||item.raw?.primaryGenreName).flatMap(g=>{
++    const s=text(typeof g==='object'?g?.name:g);
++    if(!s) return [];
++    if(/^(sci[- ]?fi|science fiction) & fantasy$/i.test(s)) return ['Science Fiction','Fantasy'];
++    if(/^action & adventure$/i.test(s)) return ['Action','Adventure'];
++    if(/^sci[- ]?fi$/i.test(s)) return ['Science Fiction'];
++    return [s];
++  }))];
++}
++function cuisine(item) {
++  const raw=item.raw||{};
++  const name=text(raw.primaryTypeDisplayName?.text||raw.primaryTypeDisplayName||raw.primaryType||item.placeMeta?.primaryTypeDisplayName);
++  if(!name || /^(restaurant|food|point_of_interest|establishment)$/i.test(name)) return '';
++  return name.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
++}
++function candidate(item,record,type) {
++  const release=text(item.releaseDate||record.releaseDate||item.raw?.release_date||item.raw?.first_air_date||item.raw?.volumeInfo?.publishedDate);
++  const title=type==='class' ? record.title : item.title||record.title;
++  const authors=list(item.raw?.volumeInfo?.authors||item.raw?.authors);
++  return {
++    id:identity(item,record,type), type, title:text(title)||'Untitled',
++    subtitle:text(item.subtitle|| (type==='book'?authors.join(', '):'') || (type==='restaurant'?item.placeMeta?.formattedAddress:'') || ''),
++    image:text(item.image||record.image), genres:genres(item,record), releaseYear:/^\d{4}/.test(release)?release.slice(0,4):'',
++    language:text(item.raw?.original_language||''), cuisine:type==='restaurant'?cuisine(item):'',
++    authors:type==='book'?authors.map(text).filter(Boolean):[],
++    artist:text(item.artistName||item.raw?.artistName||''), venue:text(item.eventMeta?.venueName||''),
++    rating:positive(record.rating), recommended:!!item.recommended
++  };
++}
++function rangeDays(start,end,year,through) {
++  const lo=[start,year+'-01-01'].sort().at(-1);
++  const hi=[end,year+'-12-31',through].sort()[0];
++  if(!day(lo)||!day(hi)||lo>hi) return [];
++  const dates=[];
++  for(let d=new Date(lo+'T00:00:00Z');d.toISOString().slice(0,10)<=hi;d.setUTCDate(d.getUTCDate()+1)) dates.push(d.toISOString().slice(0,10));
++  return dates;
++}
++function countMap(values) {
++  const counts=new Map();
++  for(const value of values.filter(Boolean)) {
++    const id=key(value); const old=counts.get(id);
++    counts.set(id,{label:old?.label||value,count:(old?.count||0)+1});
++  }
++  return [...counts.values()].sort((a,b)=>b.count-a.count||a.label.localeCompare(b.label));
++}
++function minuteValue(item,rec,type) {
++  if(type==='tv' && rec.kind==='episode-watched') return positive(rec.runtimeMinutes||rec.runtime||item.tvMeta?.episodeRuntimeMinutes||item.raw?.episode_run_time?.[0]);
++  if(type==='movie') return positive(rec.runtimeMinutes||rec.runtime||item.runtimeMinutes||item.raw?.runtime);
++  return 0;
++}
++export function availableYears(items=[],history=[],today=localToday()) {
++  const years=new Set([Number(today.slice(0,4))]);
++  const add=d=>{ if(day(d)&&d<=today) years.add(Number(d.slice(0,4))); };
++  history.forEach(h=>add(h.date));
++  for(const item of items) {
++    add(item.date);
++    const periods=list(item.progress?.readingPeriods);
++    if(item.activityMeta?.startDate) periods.push({...item.activityMeta});
++    for(const p of periods){
++      const a=day(p.startDate), b=day(p.endDate)||today;
++      if(a&&a<=today&&b>=a) for(let y=Number(a.slice(0,4));y<=Math.min(Number(b.slice(0,4)),Number(today.slice(0,4)));y++) years.add(y);
++    }
++  }
++  return [...years].sort((a,b)=>b-a);
++}
++export function buildYearWrap({items=[],history=[],year,today=localToday()}) {
++  year=Number(year); const y=String(year);
++  if(!Number.isInteger(year)||year<1000||year>9999) throw Error('Invalid year');
++  const byId=new Map(items.map(i=>[i.id,i]));
++  const rows=[]; const seen=new Set(); const datedHistoryKey=new Set(); const periodDays=new Set();
++  let undatedHistory=0;
++  function add(item,record,date,kind=record.kind||'dated-item') {
++    if(!day(date)||date>today||!date.startsWith(y+'-')) return;
++    const type=source(item,record);
++    const c=candidate(item,record,type);
++    const id=String(record.id||[c.id,date,kind,record.seasonNumber,record.episodeNumber,record.videoId].join('|'));
++    if(seen.has(id)) return; seen.add(id);
++    const minutes=minuteValue(item,record,type);
++    const pages=kind==='book-finished' ? positive(record.pageCount||item.progress?.totalPages||item.raw?.volumeInfo?.pageCount||text(record.subtitle).match(/(\d+) pages/i)?.[1]) : 0;
++    rows.push({id,date,kind,type,category:category(item,record,type),title:type==='class'||kind==='repeatable-log'||kind==='youtube-completed'?text(record.title)||c.title:c.title,
++      candidate:c, rating:positive(record.rating),minutes,pages,rewatch:record.rewatch===true, people:list(record.people||item.people).map(text).filter(Boolean),
++      season:record.seasonNumber??null,episode:record.episodeNumber??null,videoId:text(record.videoId)});
++  }
++  for(const record of history) {
++    if(!day(record.date)) {undatedHistory++;continue;}
++    const item=byId.get(record.sourceItemId)||{};
++    // A series completion dated separately is not an episode; never invent episodes.
++    const type=source(item,record);
++    if(record.sourceItemId) datedHistoryKey.add(record.sourceItemId+'|'+record.date);
++    add(item,record,record.date);
++  }
++  for(const item of items) {
++    const type=source(item);
++    const id=text(item.id);
++    const periods=list(item.progress?.readingPeriods);
++    if(type==='book') {
++      const reading=periods.length?periods:(day(item.date)?[{startDate:item.date,endDate:item.completedAt||''}]:[]);
++      for(const p of reading) {
++        const a=day(p.startDate),end=day(p.endDate);
++        if(!a) continue;
++        for(const date of rangeDays(a,end||today,y,today)) {
++          const k=id+'|'+date;
++          if(periodDays.has(k)) continue; periodDays.add(k);
++          add(item,{id:'read:'+k,kind:'book-reading-day',title:item.title},date);
++        }
++        // A dated end matches explicit completion only; paused reading is not a finish.
++        if(end && day(item.completedAt)===end && !datedHistoryKey.has(id+'|'+end)) {
++          add(item,{id:'finish:'+id+'|'+end,kind:'book-finished',title:item.title},end);
++        }
++      }
++      continue;
++    }
++    if(['event','concert'].includes(type) && (item.queueCalendarScheduled===true && item.calendarTracked!==true || item.discoverCalendarOnly===true && item.calendarTracked!==true)) continue;
++    if((item.queueStatus==='tbr'||item.queueStatus==='upnext') && item.calendarTracked!==true && !item.completedAt && !['activity'].includes(type)) continue;
++    if(type==='activity'||item.activityMeta?.startDate) {
++      const a=day(item.activityMeta?.startDate||item.date), b=day(item.activityMeta?.endDate)||a;
++      if(a) for(const date of rangeDays(a,b,y,today)) {
++        if(!datedHistoryKey.has(id+'|'+date)) add(item,{id:'activity:'+id+'|'+date,kind:'activity-day',title:item.title},date);
++      }
++    } else if(day(item.date) && !datedHistoryKey.has(id+'|'+item.date)) {
++      const kind=type==='movie'?'movie-watched':type==='restaurant'?'restaurant-visit':type==='tv'?'series-watched':type==='recipe'?'recipe-tried':'dated-item';
++      add(item,{id:'item:'+id+'|'+item.date,kind,title:item.title,rating:item.rating},item.date);
++    }
++  }
++  // Reading ranges represent inferred active calendar days, not daily reading sessions.
++  // If a finish is logged on a reading day, keep the completion and count one day.
++  const bookFinishDays=new Set(rows.filter(r=>r.kind==='book-finished').map(r=>r.candidate.id+'|'+r.date));
++  const logs=rows.filter(r=>r.kind!=='book-reading-day'||!bookFinishDays.has(r.candidate.id+'|'+r.date)).sort((a,b)=>a.date.localeCompare(b.date)||a.id.localeCompare(b.id));
++  const categoryLabels=new Map();
++  for(const r of logs){const k=key(r.category);if(!categoryLabels.has(k))categoryLabels.set(k,r.category);r.category=categoryLabels.get(k);}
++  const unique=new Map();
++  const monthly=MONTHS.map((month,i)=>({month,index:i+1,total:0,types:Object.create(null),metrics:{episodes:0,moviePlays:0,bookFinishes:0,visits:0},uniqueTitles:Object.create(null)}));
++  const daily=Object.create(null);
++  const monthUnique=MONTHS.map(()=>new Map());
++  for(const r of logs){
++    const c=unique.get(r.candidate.id)||{...r.candidate,category:r.category,logs:0,firstDate:r.date,lastDate:r.date,finished:0,episodes:0,visits:0};
++    c.logs++; c.lastDate=r.date;
++    if(r.kind==='book-finished') c.finished++;
++    if(r.kind==='episode-watched') c.episodes++;
++    if(r.kind==='restaurant-visit') c.visits++;
++    unique.set(c.id,c);
++    const m=monthly[Number(r.date.slice(5,7))-1];m.total++;m.types[r.category]=(m.types[r.category]||0)+1;
++    const sets=monthUnique[m.index-1];
++    if(!sets.has(r.category))sets.set(r.category,new Set());
++    sets.get(r.category).add(r.candidate.id);
++    if(r.kind==='episode-watched')m.metrics.episodes++;
++    if(r.kind==='movie-watched')m.metrics.moviePlays++;
++    if(r.kind==='book-finished')m.metrics.bookFinishes++;
++    if(r.kind==='restaurant-visit')m.metrics.visits++;
++    daily[r.date]=(daily[r.date]||0)+1;
++  }
++  monthly.forEach((m,i)=>{for(const [label,set] of monthUnique[i])m.uniqueTitles[label]=set.size;});
++  const titles=[...unique.values()];
++  const genreGroups=Object.fromEntries(['movie','tv','book','music','song','artist','event','concert','game','video-game','board-game'].map(t=>{
++    const pool=titles.filter(c=>c.type===t);
++    return [t,{total:pool.length,known:pool.filter(c=>c.genres.length).length,counts:countMap(pool.flatMap(c=>c.genres))}];
++  }));
++  const typeCounts=countMap(logs.map(r=>r.category)).map(c=>({...c,unique:titles.filter(t=>t.category===c.label).length}));
++  const byType=t=>titles.filter(c=>c.type===t);
++  const movieLogs=logs.filter(r=>r.kind==='movie-watched');
++  const episodeLogs=logs.filter(r=>r.kind==='episode-watched');
++  const finishes=logs.filter(r=>r.kind==='book-finished');
++  const visits=logs.filter(r=>r.kind==='restaurant-visit');
++  const ratings=logs.filter(r=>r.rating>0&&r.rating<=5);
++  const runtimeLogs=[...movieLogs,...episodeLogs];
++  const days=Object.keys(daily).sort();
++  let streak=0, longestStreak=0,last=0;
++  for(const date of days){const n=Date.parse(date);streak=n-last===86400000?streak+1:1;longestStreak=Math.max(streak,longestStreak);last=n;}
++  const weekdays=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(label=>({label,count:0}));
++  for(const r of logs) weekdays[new Date(r.date+'T00:00:00Z').getUTCDay()].count++;
++  return {
++    version:WRAP_VERSION,year,asOf:today,totalLogs:logs.length,totalTitles:titles.length,
++    counts:{movies:byType('movie').length,moviePlays:movieLogs.length,tv:byType('tv').length,episodes:episodeLogs.length,
++      uniqueEpisodes:new Set(episodeLogs.map(r=>r.season!=null&&r.episode!=null?r.candidate.id+'|'+r.season+'|'+r.episode:r.id)).size,
++      books:byType('book').length,booksFinished:new Set(finishes.map(r=>r.candidate.id)).size,bookFinishes:finishes.length,
++      restaurants:byType('restaurant').length,visits:visits.length,readingDays:new Set(logs.filter(r=>r.type==='book').map(r=>r.date)).size,
++      minutes:runtimeLogs.reduce((a,r)=>a+r.minutes,0),runtimeKnown:runtimeLogs.filter(r=>r.minutes>0).length,runtimeTotal:runtimeLogs.length,
++      pages:finishes.reduce((a,r)=>a+r.pages,0),pagesKnown:finishes.filter(r=>r.pages>0).length,rewatches:logs.filter(r=>r.rewatch).length,
++      activeDays:days.length,longestStreak,undatedHistory},
++    monthly,daily,weekdays,typeCounts,titles,genreGroups,
++    screenGenres:countMap(titles.filter(c=>['tv','movie'].includes(c.type)).flatMap(c=>c.genres)),
++    genresKnown:titles.filter(c=>['tv','movie'].includes(c.type)&&c.genres.length).length,
++    cuisines:countMap(byType('restaurant').map(c=>c.cuisine)),
++    decades:countMap(titles.filter(c=>['tv','movie','book'].includes(c.type)&&c.releaseYear).map(c=>Math.floor(Number(c.releaseYear)/10)*10+'s')).sort((a,b)=>a.label.localeCompare(b.label)),
++    languages:countMap(titles.filter(c=>['tv','movie'].includes(c.type)).map(c=>c.language)),
++    people:countMap(logs.flatMap(r=>[...new Set(r.people)])),artists:countMap(titles.filter(c=>['music','song','concert','artist'].includes(c.type)).map(c=>c.artist)),
++    venues:countMap(titles.map(c=>c.venue)),authors:countMap(byType('book').flatMap(c=>c.authors)),
++    ratings:{count:ratings.length,average:ratings.length?ratings.reduce((a,r)=>a+r.rating,0)/ratings.length:null,distribution:countMap(ratings.map(r=>String(r.rating))).sort((a,b)=>Number(a.label)-Number(b.label))},
++    // Compact audit/export data; excludes free-text notes and attachments.
++    logs:logs.map(({candidate,...r})=>({...r,titleId:candidate.id}))
++  };
++}
++// Maintain a sorted top five. Binary-insert every candidate, discarding only
++// those below fifth. The result is exact for consistent pairwise preferences.
++export function createQuiz(candidates,random=Math.random) {
++  const pool=candidates.map(c=>({...c}));
++  for(let i=pool.length-1;i>0;i--){const j=Math.floor(random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]];}
++  return {version:1,pool,choices:[]};
++}
++export function quizProgress(quiz) {
++  const pool=quiz?.pool||[], choices=quiz?.choices||[];
++  const top=[];let cursor=0,used=0;
++  for(const c of pool){
++    if(!top.length){top.push(c);cursor++;continue;}
++    let low=0,high=top.length;
++    while(low<high){
++      const mid=Math.floor((low+high)/2);
++      if(used>=choices.length) return {done:false,top,cursor,total:pool.length,used,pair:[c,top[mid]]};
++      const pick=choices[used++];
++      if(pick===c.id) high=mid;else if(pick===top[mid].id) low=mid+1;else throw Error('Invalid saved comparison');
++    }
++    top.splice(low,0,c);if(top.length>5)top.pop();cursor++;
++  }
++  return {done:true,top,cursor,total:pool.length,used,pair:[]};
++}
+diff --git a/wrapped-ui.js b/wrapped-ui.js
+new file mode 100644
+--- /dev/null
++++ b/wrapped-ui.js
+@@ -0,0 +1,178 @@
++import { availableYears, buildYearWrap, createQuiz, quizProgress, QUIZ_TYPES, MONTHS, localToday } from './wrapped-core.js';
++
++const esc = v => String(v??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
++const num = v => Number(v||0).toLocaleString();
++const plural = (n,s,p=s+'s') => n===1?s:p;
++const monthlyMetrics={':episodes':'TV episodes watched',':moviePlays':'Movie watch logs',':bookFinishes':'Book completion logs',':visits':'Restaurant visits'};
++const filterName=filter=>filter==='__all__'?'All activity':monthlyMetrics[filter]||(filter.startsWith(':unique:')?'Distinct '+filter.slice(8)+' per month':filter);
++const monthValue=(m,filter)=>filter==='__all__'?m.total:filter.startsWith(':unique:')?m.uniqueTitles?.[filter.slice(8)]||0:filter.startsWith(':')?m.metrics?.[filter.slice(1)]||0:m.types[filter]||0;
++const chartPalette=['#8b6cd6','#36a69f','#ec9865','#efbcca','#719bd8','#d9b86f'];
++const labels={movie:'Movies',tv:'TV',book:'Books',music:'Albums / music',song:'Songs',artist:'Artists',event:'Events',concert:'Concerts',game:'Games','video-game':'Video games','board-game':'Board games'};
++const parse = value => {try{return typeof value==='string'?JSON.parse(value):value||null;}catch{return null;}};
++const safeImage = value => {try {const url=new URL(value);return ['http:','https:'].includes(url.protocol)?url.href:'';}catch{return '';}};
++function download(name,text,type='application/json'){
++  const url=URL.createObjectURL(new Blob([text],{type}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
++}
++function barRows(rows, maxRows=10) {
++  if(!rows?.length)return '<p class="ow-muted">No metadata logged for this breakdown.</p>';
++  const max=Math.max(1,...rows.map(r=>r.count));
++  return '<div class="ow-bars">'+rows.slice(0,maxRows).map((r,i)=>'<div class="ow-bar-row"><span>'+esc(r.label)+'</span><div class="ow-bar-track"><i style="width:'+Math.round(100*r.count/max)+'%;background:'+chartPalette[i%chartPalette.length]+'"></i></div><strong>'+num(r.count)+'</strong></div>').join('')+'</div>';
++}
++function panel(title,body,note=''){return '<section class="ow-panel"><h3>'+esc(title)+'</h3>'+body+(note?'<p class="ow-muted ow-note">'+esc(note)+'</p>':'')+'</section>';}
++function metric(value,label,detail=''){return '<div class="ow-metric"><strong>'+esc(value)+'</strong><span>'+esc(label)+'</span>'+(detail?'<small>'+esc(detail)+'</small>':'')+'</div>';}
++function showTitle(c, rank) {
++  const image=safeImage(c.image);
++  return '<div class="ow-rank-row"><b class="ow-position">'+rank+'</b>'+(image?'<img loading="lazy" src="'+esc(image)+'" alt="">':'<span class="ow-cover-placeholder" aria-hidden="true">'+esc(c.title.slice(0,1))+'</span>')+'<div><strong>'+esc(c.title)+'</strong><small>'+esc([c.subtitle,c.releaseYear].filter(Boolean).join(' · ')||c.category||'')+'</small></div></div>';
++}
++function lineChart(w,filter){
++  const points=w.monthly.map(m=>monthValue(m,filter));
++  const max=Math.max(1,...points);const step=Math.max(1,Math.ceil(max/4));const top=step*4;
++  const l=40,r=16,t=19,b=34,W=660,H=240;
++  const x=i=>l+i*(W-l-r)/11,y=v=>t+(top-v)*(H-t-b)/top;
++  const path=points.map((v,i)=>(i?'L':'M')+x(i)+' '+y(v)).join(' ');
++  const area=path+' L'+x(11)+' '+y(0)+' L'+x(0)+' '+y(0)+' Z';
++  const axes=Array.from({length:5},(_,i)=>{const val=i*step;return '<line x1="'+l+'" y1="'+y(val)+'" x2="'+(W-r)+'" y2="'+y(val)+'" stroke="#e4dfe9" stroke-dasharray="3 4"/><text x="'+(l-8)+'" y="'+(y(val)+4)+'" text-anchor="end">'+val+'</text>';}).join('');
++  return '<div class="ow-chart-wrap"><svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+esc(filterName(filter)+': '+points.map((p,i)=>MONTHS[i]+' '+p).join(', '))+'"><defs><linearGradient id="ow-area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#8b6cd6" stop-opacity=".25"/><stop offset="100%" stop-color="#8b6cd6" stop-opacity=".025"/></linearGradient></defs>'+axes+'<path d="'+area+'" fill="url(#ow-area)"/><path d="'+path+'" fill="none" stroke="#7452be" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'+points.map((p,i)=>'<g><title>'+MONTHS[i]+': '+p+'</title><circle cx="'+x(i)+'" cy="'+y(p)+'" r="4.5" fill="#7452be" stroke="white" stroke-width="1.5"/><text x="'+x(i)+'" y="'+(H-12)+'" text-anchor="middle">'+MONTHS[i]+'</text></g>').join('')+'</svg></div>';
++}
++function monthlyTable(w){
++  const rows=[{label:'All activity',all:true,count:w.totalLogs},...w.typeCounts];
++  return '<div class="ow-table-scroll"><table class="ow-table"><thead><tr><th scope="col">Type</th>'+MONTHS.map(m=>'<th scope="col">'+m+'</th>').join('')+'<th scope="col">Total</th></tr></thead><tbody>'+rows.map(row=>'<tr><th scope="row">'+esc(row.label)+'</th>'+w.monthly.map(m=>'<td>'+num(row.all?m.total:m.types[row.label])+'</td>').join('')+'<td><b>'+num(row.count)+'</b></td></tr>').join('')+'</tbody></table></div>';
++}
++function heatmap(w){
++  const first=new Date(w.year+'-01-01T00:00:00Z'),end=new Date(w.year+'-12-31T00:00:00Z');
++  const start=new Date(first); start.setUTCDate(start.getUTCDate()-start.getUTCDay());
++  const cells=[];const max=Math.max(1,...Object.values(w.daily));const monthLabels=[];
++  for(let d=new Date(start),week=0;d<=end;week++){
++    for(let i=0;i<7;i++,d.setUTCDate(d.getUTCDate()+1)){
++      const s=d.toISOString().slice(0,10);
++      if(d<first||d>end){cells.push('<span class="ow-heat-blank"></span>');continue;}
++      if(d.getUTCDate()===1)monthLabels.push({week,label:MONTHS[d.getUTCMonth()]});
++      const n=w.daily[s]||0;
++      const level=n?Math.max(1,Math.ceil(n/max*4)):0;
++      cells.push('<span class="ow-heat-cell ow-heat-'+level+'" title="'+s+': '+n+' activity '+plural(n,'entry','entries')+'" aria-label="'+s+': '+n+'"></span>');
++    }
++  }
++  const width=Math.ceil(cells.length/7)*14;
++  return '<div class="ow-heat-scroll"><div style="width:'+width+'px"><div class="ow-heat-months">'+monthLabels.map(m=>'<span style="left:'+m.week*14+'px">'+m.label+'</span>').join('')+'</div><div class="ow-heat-grid" role="img" aria-label="Activity calendar: '+w.counts.activeDays+' active days">'+cells.join('')+'</div></div></div><div class="ow-heat-legend"><span>Less</span>'+[0,1,2,3,4].map(i=>'<i class="ow-heat-cell ow-heat-'+i+'"></i>').join('')+'<span>More</span></div>';
++}
++export function installWrapped({getData,getSaved,save}) {
++  const buttons=[...document.querySelectorAll('[data-open-wrapped]')];
++  if(!buttons.length)return {close(){}};
++  const dialog=document.createElement('dialog');
++  dialog.className='omni-wrapped';dialog.setAttribute('aria-label','Annual Wrapped');
++  dialog.innerHTML='<header class="ow-top"><div class="ow-brand">omni <span>wrapped</span></div><button type="button" class="ow-close" data-ow="close" aria-label="Close Wrapped">×</button></header><div class="ow-body"></div>';
++  document.body.append(dialog);
++  const body=dialog.querySelector('.ow-body');
++  let selected=Number(localToday().slice(0,4)),tab='overview',filter='__all__',quizType='movie',model=null,previewLive=false,status='',busy=false;
++  function savedYear(){return getSaved()?.[selected]||{};}
++  function archive(){const value=parse(savedYear().archive);return value?.version===1&&value.year===selected?value:null;}
++  function makeModel(){
++    model=(!previewLive&&archive())||buildYearWrap({...getData(),year:selected});
++    if(filter!=='__all__'&&!filter.startsWith(':')&&!model.typeCounts.some(r=>r.label===filter)) filter='__all__';
++  }
++  function getQuiz(type){const q=parse(savedYear().quizzes?.[type]);return q?.version===1&&Array.isArray(q.pool)&&Array.isArray(q.choices)?q:null;}
++  async function commit(patch){
++    if(busy)return;busy=true;status='';
++    try{await save(selected,patch);status='Saved locally. If signed in, Omni will sync your changes.';return true;}catch(e){status='Save failed. Please retry or export a backup.';console.error(e);return false;}
++    finally{busy=false;render();}
++  }
++  function header(){
++    const years=[...new Set([...availableYears(getData().items,getData().history),...Object.keys(getSaved()||{}).map(Number).filter(Number.isInteger),selected])].sort((a,b)=>b-a);
++    const archived=archive();
++    return '<div class="ow-controls"><label class="ow-year-label">Year <select data-ow-select="year">'+years.map(y=>'<option '+(y===selected?'selected':'')+' value="'+y+'">'+y+(parse(getSaved()?.[y]?.archive)?' · saved':'')+'</option>').join('')+'</select></label><div class="ow-controls-right"><span class="ow-state">'+(archived&&!previewLive?'Saved snapshot':'Live from logs')+'</span><button type="button" class="ow-button ow-secondary" data-ow="export">Export JSON</button></div></div><div class="ow-tabs" role="tablist" aria-label="Wrapped sections">'+[['overview','Overview'],['monthly','Monthly'],['taste','Your taste'],['ranking','Top five']].map(([id,title])=>'<button role="tab" aria-selected="'+(tab===id)+'" type="button" data-ow-tab="'+id+'" class="'+(tab===id?'ow-active':'')+'">'+title+'</button>').join('')+'</div>';
++  }
++  function overview(){
++    const w=model,c=w.counts;
++    const peak=w.monthly.reduce((a,b)=>b.total>a.total?b:a);
++    const favorite=w.screenGenres[0]?.label;
++    const hero='<section class="ow-hero"><div><p class="ow-eyebrow">YOUR YEAR IN LOGS</p><h1>'+w.year+'<br><span>Wrapped.</span></h1><p>'+(!w.totalLogs?'No dated activity in this year yet.':num(w.totalLogs)+' activity '+plural(w.totalLogs,'entry','entries')+' · '+num(w.totalTitles)+' distinct titles / items')+'</p></div><div class="ow-hero-stat"><strong>'+num(c.activeDays)+'</strong><span>active days</span></div></section>';
++    const stats='<div class="ow-metrics">'+metric(num(c.movies),'Movies',num(c.moviePlays)+' watch logs')+metric(num(c.tv),'TV shows',num(c.episodes)+' episode logs')+metric(num(c.books),'Books logged',num(c.booksFinished)+' finished')+metric(num(c.restaurants),'Restaurants',num(c.visits)+' visits')+metric(num(c.uniqueEpisodes),'Distinct episodes',num(c.episodes)+' watch logs')+metric(num(c.readingDays),'Book activity days','Reading ranges and completions')+metric(num(c.rewatches),'Repeat watches / reads','Marked as repeats in Omni')+metric(c.runtimeKnown?'≈ '+(c.minutes/60).toFixed(1)+' h':'—','Watch time',c.runtimeKnown+' / '+c.runtimeTotal+' logs with runtime')+metric(c.pagesKnown?num(c.pages):'—','Pages in finished books',c.pagesKnown+' / '+c.bookFinishes+' finish logs with page count')+'</div>';
++    const highlights='<div class="ow-feature-grid">'+panel('At a glance','<div class="ow-highlight"><strong>'+esc(peak.total?peak.month:'—')+'</strong><span>Busiest month · '+num(peak.total)+' entries</span></div><div class="ow-highlight"><strong>'+esc(favorite||'—')+'</strong><span>Most logged screen genre</span></div><div class="ow-highlight"><strong>'+num(c.longestStreak)+' days</strong><span>Longest activity streak</span></div>')+panel('Every type you logged',w.typeCounts.length?'<div class="ow-type-list">'+w.typeCounts.map(t=>'<div><span>'+esc(t.label)+'</span><strong>'+num(t.count)+'</strong><small>'+num(t.unique)+' distinct</small></div>').join('')+'</div>':'<p class="ow-muted">Nothing logged yet.</p>')+'</div>';
++    return hero+stats+highlights+panel('Your most logged titles',w.titles.length?[...w.titles].sort((a,b)=>b.logs-a.logs||a.title.localeCompare(b.title)).slice(0,8).map(c=>'<div class="ow-frequent"><span>'+esc(c.title)+'</span><small>'+esc(c.category)+'</small><strong>'+num(c.logs)+'</strong></div>').join(''):'<p class="ow-muted">No titles yet.</p>','Counts include reading/activity range days; they are not necessarily separate sessions.')+panel('Your favourites','<div class="ow-mini-rankings">'+Object.entries(QUIZ_TYPES).map(([type,label])=>{
++      const q=getQuiz(type);const result=q?quizProgress(q):null;
++      return '<div><h4>'+label+'</h4>'+(result?.done&&result.top.length?result.top.map((c,i)=>'<p><b>'+(i+1)+'.</b> '+esc(c.title)+'</p>').join(''):'<p class="ow-muted">'+(q?'Quiz in progress':'Not ranked yet')+'</p>')+'<button type="button" class="ow-link" data-ow-rank="'+type+'">'+(result?.done?'View ranking':q?'Continue quiz':'Start quiz')+' →</button></div>';
++    }).join('')+'</div>');
++  }
++  function monthly(){
++    const w=model;const peak=w.monthly.reduce((a,b)=>b.total>a.total?b:a);
++    return '<section class="ow-page-title"><h1>Your year, month by month</h1><p>Activity entries by their logged dates, January through December.</p></section>'+panel('Monthly activity','<div class="ow-chart-controls"><label>Show <select data-ow-select="filter"><option value="__all__">All activity</option>'+[...Object.entries(monthlyMetrics),...w.typeCounts.map(r=>[r.label,r.label+' activity']),...w.typeCounts.map(r=>[':unique:'+r.label,'Distinct '+r.label+' per month'])].map(([value,label])=>'<option value="'+esc(value)+'" '+(filter===value?'selected':'')+'>'+esc(label)+'</option>').join('')+'</select></label><span>'+num(w.monthly.reduce((n,m)=>n+(monthValue(m,filter)),0))+' across months</span></div>'+lineChart(w,filter)+'<div class="ow-month-labels">'+w.monthly.map(m=>'<div><small>'+m.month+'</small><b>'+num(monthValue(m,filter))+'</b></div>').join('')+'</div>','Future months and days with no logs are shown as zero. Reading/activity ranges contribute one entry per active date.')+
++    '<div class="ow-metrics ow-metrics-third">'+metric(peak.total?peak.month:'—','Peak month',num(peak.total)+' entries')+metric(num(w.counts.activeDays),'Active days')+metric(num(w.counts.longestStreak),'Longest streak','consecutive active days')+'</div>'+
++    panel('Activity calendar',heatmap(w),'Each square is one calendar date; darker squares indicate more logged activity.')+
++    panel('Monthly totals by type',monthlyTable(w)+'<button type="button" class="ow-button ow-secondary" data-ow="csv">Export activity CSV</button>')+
++    panel('Day of the week',barRows(w.weekdays,7));
++  }
++  function taste(){
++    const w=model;
++    return '<section class="ow-page-title"><h1>What you gravitated toward</h1><p>Based on distinct titles and stored metadata, not inferred preferences or star ratings.</p></section>'+
++    '<div class="ow-feature-grid">'+panel('Screen genres',barRows(w.screenGenres,20),'Genre metadata available for '+w.genresKnown+' of '+(w.counts.movies+w.counts.tv)+' films and shows. Multi-genre titles count in each genre.')+
++    panel('Release decades',barRows(w.decades,20),'Release decade of distinct logged films, shows and books with a saved release year.')+
++    Object.entries(w.genreGroups).filter(([,g])=>g.total>0).map(([type,g])=>panel((labels[type]||type)+' genres',barRows(g.counts,15),g.known+' of '+g.total+' titles have saved genres.')).join('')+
++    panel('Restaurant categories',barRows(w.cuisines),'Uses saved Google Places primary category where available; generic “restaurant” is excluded.')+
++    panel('Original screen languages',barRows(w.languages),'Saved language codes, where available.')+
++    (w.authors.length?panel('Authors',barRows(w.authors)):'')+(w.artists.length?panel('Artists',barRows(w.artists)):'')+
++    (w.venues.length?panel('Event venues',barRows(w.venues)):'')+(w.people.length?panel('People in your logs',barRows(w.people),'Where names were recorded; range days can repeat people.'):'')+
++    panel('Recorded ratings',w.ratings.count?'<div class="ow-highlight"><strong>'+w.ratings.average.toFixed(2)+' / 5</strong><span>'+num(w.ratings.count)+' rated activity entries</span></div>'+barRows(w.ratings.distribution):'<p class="ow-muted">No rated entries with dates. Use the Top five quiz instead.</p>','Unrated entries are excluded. Some Omni log ratings inherit the item rating.')+'</div>';
++  }
++  function choiceCard(c,index){
++    const image=safeImage(c.image);
++    return '<button type="button" class="ow-choice" data-ow-choice="'+esc(c.id)+'"><div class="ow-choice-art">'+(image?'<img src="'+esc(image)+'" alt="">':'<span aria-hidden="true">'+esc(c.title.slice(0,1))+'</span>')+'</div><div class="ow-choice-info"><strong>'+esc(c.title)+'</strong><small>'+esc([c.subtitle,c.releaseYear].filter(Boolean).join(' · '))+'</small><span>Choose '+(index===0?'A':'B')+'</span></div></button>';
++  }
++  function ranking(){
++    const candidates=model.titles.filter(c=>c.type===quizType);
++    const q=getQuiz(quizType);
++    const result=q?quizProgress(q):null;
++    const changed=q && (q.pool.length!==candidates.length||q.pool.some(c=>!candidates.some(x=>x.id===c.id)));
++    return '<section class="ow-page-title"><h1>Pick your top five</h1><p>Choose the one you liked more. Every distinct dated title is considered; no ratings required.</p></section><div class="ow-quiz-tabs">'+Object.entries(QUIZ_TYPES).map(([type,label])=>'<button type="button" data-ow-rank="'+type+'" class="'+(type===quizType?'ow-active':'')+'">'+label+' <small>'+model.titles.filter(c=>c.type===type).length+'</small></button>').join('')+'</div>'+
++    (changed?'<p class="ow-notice">The saved quiz has a different title pool from this view. Your existing ranking is preserved; restart to include the current pool.</p>':'')+
++    (!q?panel(QUIZ_TYPES[quizType],candidates.length?'<div class="ow-quiz-intro"><strong>'+num(candidates.length)+'</strong><p>'+plural(candidates.length,'title')+' in the running</p><p class="ow-muted">Your choices build a ranked shortlist of up to five. Progress is saved after every choice.</p><button type="button" class="ow-button" data-ow="start-quiz">Start this or that</button></div>':'<p class="ow-muted">No eligible dated '+QUIZ_TYPES[quizType].toLowerCase()+' in this year.</p>'):
++    result.done?panel('Your '+selected+' '+QUIZ_TYPES[quizType].toLowerCase()+' ranking','<div class="ow-rank-list">'+result.top.map((c,i)=>showTitle(c,i+1)).join('')+'</div><p class="ow-muted">All '+q.pool.length+' titles considered · '+result.used+' choices made</p><div class="ow-actions"><button class="ow-button ow-secondary" type="button" data-ow="restart-quiz" '+(!candidates.length?'disabled':'')+'>Start over</button><button class="ow-button ow-secondary" type="button" data-ow="undo" '+(!q.choices.length?'disabled':'')+'>Undo last choice</button></div>'):
++    panel('Which did you like more?','<div class="ow-progress"><span>'+result.cursor+' of '+result.total+' titles considered</span><span>'+result.used+' choices</span><div><i style="width:'+Math.round(100*result.cursor/result.total)+'%"></i></div></div><div class="ow-choices">'+(result.used%2?[...result.pair].reverse():result.pair).map(choiceCard).join('')+'</div><div class="ow-actions"><button class="ow-button ow-secondary" type="button" data-ow="undo" '+(!q.choices.length?'disabled':'')+'>Undo last choice</button><button class="ow-button ow-secondary" type="button" data-ow="restart-quiz">Restart</button></div><details class="ow-provisional"><summary>Current provisional top '+result.top.length+'</summary>'+result.top.map((c,i)=>showTitle(c,i+1)).join('')+'</details>'))+
++    '<p class="ow-muted ow-note">The quiz uses binary insertion into a five-title shortlist, so it scales to large libraries without comparing every possible pair. Consistent choices produce an ordered top five; subjective or inconsistent preferences can change the result.</p>';
++  }
++  function footer(){
++    const archived=archive();
++    return '<footer class="ow-footer"><div><strong>Keep this year</strong><p>'+(archived?'Snapshot saved as of '+esc(archived.asOf)+'. Your rankings are stored separately.':'Save an archive to preserve this view even if your logs change.')+'</p><div class="ow-actions">'+(archived&&!previewLive?'<button type="button" class="ow-button ow-secondary" data-ow="live">View current logs instead</button>':'<button type="button" class="ow-button" data-ow="archive">'+(archived?'Replace saved snapshot':'Save year snapshot')+'</button>')+(archived&&previewLive?'<button type="button" class="ow-button ow-secondary" data-ow="restore">Return to snapshot</button>':'')+'<button type="button" class="ow-button ow-secondary" data-ow="refresh">Refresh from logs</button></div></div><details><summary>How counts work</summary><p>Explicit date logs and dated library entries count; undated completions, future dates and unconfirmed scheduled events do not. Hidden dated logs are included. If a dated item and history record share a date, history takes priority. Multiple logged watches or visits remain separate; a show is one distinct title. Reading ranges and activity ranges count as dated calendar activity, not necessarily actual sessions. Finished books need a dated completion or completion matching a dated reading-range end. Undated history records across all years: '+num(model.counts.undatedHistory)+'. Runtime and page totals only use stored metadata and are estimates or lower bounds, not actual time spent or pages read. Snapshot saves the summary and compact dated rows, not notes or attachments.</p></details><p class="ow-status" role="status">'+esc(status)+'</p></footer>';
++  }
++  function render(){
++    if(!model)return;
++    const scroll=body.scrollTop;
++    body.innerHTML=header()+(tab==='monthly'?monthly():tab==='taste'?taste():tab==='ranking'?ranking():overview())+footer();
++    body.scrollTop=scroll;
++  }
++  function open(){selected=Number(localToday().slice(0,4));tab='overview';filter='__all__';previewLive=false;status='';makeModel();render();if(!dialog.open)dialog.showModal();body.scrollTop=0;}
++  buttons.forEach(b=>b.addEventListener('click',open));
++  dialog.addEventListener('change',ev=>{
++    const kind=ev.target.dataset.owSelect;
++    if(kind==='year'){selected=Number(ev.target.value);previewLive=false;filter='__all__';status='';makeModel();render();body.scrollTop=0;}
++    if(kind==='filter'){filter=ev.target.value;render();}
++  });
++  dialog.addEventListener('click',async ev=>{
++    const btn=ev.target.closest('button');if(!btn)return;
++    if(btn.dataset.ow==='close'){dialog.close();return;}
++    if(busy)return;
++    if(btn.dataset.owTab){tab=btn.dataset.owTab;render();body.scrollTop=0;return;}
++    if(btn.dataset.owRank){quizType=btn.dataset.owRank;tab='ranking';render();body.scrollTop=0;return;}
++    const action=btn.dataset.ow;
++    if(btn.dataset.owChoice){
++      const q=getQuiz(quizType),p=quizProgress(q),choice=btn.dataset.owChoice;
++      if(!p.pair.some(c=>c.id===choice))return;
++      q.choices.push(choice);btn.disabled=true;await commit({quizType,quiz:JSON.stringify(q)});return;
++    }
++    if(action==='start-quiz'||action==='restart-quiz'){
++      if(action==='restart-quiz'&&!confirm('Discard this category’s saved choices and rank the current titles again?'))return;
++      await commit({quizType,quiz:JSON.stringify(createQuiz(model.titles.filter(c=>c.type===quizType)))});return;
++    }
++    if(action==='undo'){const q=getQuiz(quizType);if(q?.choices.length){q.choices.pop();await commit({quizType,quiz:JSON.stringify(q)});}return;}
++    if(action==='archive'){if(archive()&&!confirm('Replace this year’s archived statistics? Saved ranking choices will be kept.'))return;if(await commit({archive:JSON.stringify(model)})){previewLive=false;makeModel();render();}return;}
++    if(action==='live'||action==='refresh'){previewLive=true;makeModel();status='Showing current logs.';render();return;}
++    if(action==='restore'){previewLive=false;makeModel();status='';render();return;}
++    if(action==='export'){download('omni-wrapped-'+selected+'.json',JSON.stringify({version:1,year:selected,wrap:model,archive:archive(),quizzes:Object.fromEntries(Object.entries(savedYear().quizzes||{}).map(([t,q])=>[t,parse(q)]))},null,2));return;}
++    if(action==='csv'){
++      // Quote all values and prevent spreadsheet formula execution.
++      const cell=v=>'"'+String(v??'').replace(/^[\s]*[=+\-@]/,m=>"'"+m).replace(/"/g,'""')+'"';
++      const data=[['date','type','kind','title','season','episode','rating','runtime_minutes','pages','rewatch'],...model.logs.map(r=>[r.date,r.category,r.kind,r.title,r.season,r.episode,r.rating||'',r.minutes||'',r.pages||'',r.rewatch])];
++      download('omni-wrapped-'+selected+'-activity.csv',data.map(r=>r.map(cell).join(',')).join('\r\n'),'text/csv;charset=utf-8');return;
++    }
++  });
++  return {close(){if(dialog.open)dialog.close();}};
++}
+diff --git a/wrapped.css b/wrapped.css
+new file mode 100644
+--- /dev/null
++++ b/wrapped.css
+@@ -0,0 +1,44 @@
++/* Scoped styles: no changes to Omni's existing Library, calendar or navigation. */
++.omni-wrap-entry{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;border-radius:12px;padding:10px 14px;background:#514277;color:white;font:inherit;font-size:.85rem;font-weight:650;line-height:1.2;cursor:pointer;white-space:nowrap;box-shadow:0 2px 8px #51427718}
++.omni-wrap-entry:hover{background:#382858}.omni-wrap-entry::before{content:"✳";font-size:1.1rem;color:#e6d5ff}
++.ow-library-entry{margin:0 0 16px;display:flex;justify-content:flex-end}
++dialog.omni-wrapped{box-sizing:border-box;width:min(1020px,calc(100% - 32px));height:min(900px,calc(100dvh - 36px));max-width:100%;max-height:100%;margin:auto;border:none;border-radius:23px;padding:0;overflow:hidden;color:#262334;background:#f8f7fb;box-shadow:0 24px 100px #17132965;font-family:inherit}
++dialog.omni-wrapped[open]{display:flex;flex-direction:column}dialog.omni-wrapped::backdrop{background:#181329a8;backdrop-filter:blur(4px)}
++.omni-wrapped *{box-sizing:border-box}.omni-wrapped button,.omni-wrapped select{font-family:inherit}.omni-wrapped button{cursor:pointer}.omni-wrapped button:disabled{cursor:default;opacity:.48}.omni-wrapped button:focus-visible,.omni-wrapped select:focus-visible{outline:3px solid #a58be9;outline-offset:3px}
++.ow-top{height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 28px;background:#fff;border-bottom:1px solid #e5e1ec;flex:none}
++.ow-brand{font-weight:800;font-size:1.15rem;letter-spacing:-.04em;color:#2b263a}.ow-brand span{font-weight:500;color:#8a71c0;letter-spacing:-.02em;margin-left:4px}
++.ow-close{border:0;border-radius:50%;width:40px;height:40px;background:#f0edf6;color:#34284c;font-size:28px;line-height:1;display:grid;place-items:center}
++.ow-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:24px 28px 36px;scrollbar-gutter:stable}
++.ow-controls,.ow-controls-right,.ow-actions,.ow-chart-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.ow-controls{justify-content:space-between;margin-bottom:16px}
++.ow-year-label,.ow-chart-controls label{display:flex;gap:9px;align-items:center;color:#645e70;font-size:.83rem;font-weight:650}
++.omni-wrapped select{border:1px solid #dcd6e8;background:white;color:#272135;border-radius:10px;padding:9px 12px;font-size:.9rem;max-width:100%;min-height:42px}
++.ow-state{font-size:.76rem;color:#6d627b;font-weight:650}.ow-button{border:1px solid #5e459c;border-radius:10px;color:white;background:#5e459c;padding:10px 15px;font-weight:650;font-size:.85rem;min-height:42px;line-height:1.2}.ow-button:hover{background:#483177}
++.ow-secondary{color:#4b3d6a;background:white;border:1px solid #ded7e9}.ow-secondary:hover{background:#f0ebf8}
++.ow-tabs{display:flex;gap:4px;padding:4px;background:#eae6f1;border-radius:13px;margin-bottom:22px;overflow:auto}
++.ow-tabs button,.ow-quiz-tabs button{border:0;border-radius:10px;background:transparent;color:#625871;font-weight:650;min-height:42px;padding:9px 14px;white-space:nowrap;flex:1;font-size:.87rem}
++.ow-tabs button.ow-active,.ow-quiz-tabs button.ow-active{background:white;color:#4e367d;box-shadow:0 2px 8px #2c174916}
++.ow-hero{position:relative;isolation:isolate;overflow:hidden;display:flex;justify-content:space-between;align-items:flex-end;min-height:260px;border-radius:22px;padding:30px 34px;background:radial-gradient(ellipse at 97% 5%,#a27ade 0%,transparent 46%),linear-gradient(135deg,#281f48,#514285 60%,#7855b3);color:white;margin-bottom:18px}
++.ow-hero::after{content:"";position:absolute;z-index:-1;width:340px;height:340px;right:-55px;bottom:-205px;border:50px solid #e2b9ff38;border-radius:50%}
++.ow-eyebrow{font-weight:650;letter-spacing:.15em;font-size:.72rem!important;color:#e7dafb!important;margin:0 0 12px!important}.ow-hero h1{font-size:clamp(3.25rem,7vw,5.3rem);line-height:.92;font-weight:800;letter-spacing:-.075em;margin:0;color:#fff}.ow-hero h1 span{font-weight:500;color:#e2caff}.ow-hero p{color:#f4edff;margin:20px 0 0;font-size:.94rem}
++.ow-hero-stat{display:flex;flex-direction:column;text-align:right;white-space:nowrap;padding-bottom:4px}.ow-hero-stat strong{font-size:clamp(2.8rem,6vw,4.5rem);line-height:1;letter-spacing:-.07em;color:#fff}.ow-hero-stat span{font-size:.9rem;color:#e8dcff}
++.ow-metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}.ow-metric{background:white;border:1px solid #e6e0ed;border-radius:15px;padding:18px 17px;min-width:0;display:flex;flex-direction:column;gap:5px}
++.ow-metric strong{font-size:clamp(1.6rem,3.8vw,2.5rem);letter-spacing:-.055em;line-height:1.1;color:#41306b}.ow-metric span{font-size:.91rem;font-weight:700;color:#373044}.ow-metric small{font-size:.73rem;color:#716980;line-height:1.4}
++.ow-feature-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start}
++.ow-panel{border:1px solid #e5e0ec;border-radius:17px;background:white;padding:22px;margin-bottom:16px;min-width:0}
++.ow-feature-grid>.ow-panel{margin-bottom:0}.ow-feature-grid{margin-bottom:16px}.ow-panel h3{color:#2b2638;font-size:1.12rem;font-weight:740;letter-spacing:-.025em;margin:0 0 16px}
++.ow-muted{color:#766d80;font-size:.83rem;line-height:1.55;margin:8px 0}.ow-note{margin-top:15px!important}
++.ow-highlight{display:flex;flex-direction:column;gap:4px;padding:10px 0}.ow-highlight+ .ow-highlight{border-top:1px solid #eee9f4}.ow-highlight strong{font-weight:750;color:#69509c;font-size:1.5rem;letter-spacing:-.03em;overflow-wrap:anywhere}.ow-highlight span{color:#696173;font-size:.83rem}
++.ow-type-list{display:grid;gap:10px}.ow-type-list>div,.ow-frequent{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:12px;padding:7px 0;border-bottom:1px solid #eeeaf3;font-size:.87rem}.ow-type-list>div:last-child,.ow-frequent:last-child{border-bottom:0}.ow-type-list small,.ow-frequent small{color:#776e82;font-size:.73rem}.ow-type-list strong,.ow-frequent strong{color:#624b91;min-width:28px;text-align:right}
++.ow-mini-rankings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.ow-mini-rankings>div{border-radius:12px;background:#f7f4fb;padding:14px}.ow-mini-rankings h4{margin:0 0 8px;color:#3b3152;font-size:.93rem}.ow-mini-rankings p{font-size:.82rem;margin:6px 0;overflow-wrap:anywhere}.ow-link{padding:10px 0 0;background:transparent;border:0;color:#6b49a6;font-size:.84rem;font-weight:750;text-align:left}
++.ow-page-title{margin:4px 0 20px}.ow-page-title h1{font-size:clamp(1.6rem,4vw,2.4rem);letter-spacing:-.055em;line-height:1.15;margin:0 0 8px;color:#302343}.ow-page-title p{color:#6e657a;font-size:.9rem;line-height:1.5;margin:0}
++.ow-chart-controls{justify-content:space-between;margin:0 0 9px;color:#6b5b82;font-size:.83rem}.ow-chart-wrap{width:100%;overflow:auto}.ow-chart-wrap svg{width:100%;min-width:450px;height:auto;display:block}.ow-chart-wrap svg text{font-family:inherit;font-size:11px;fill:#756d80}.ow-month-labels{display:grid;grid-template-columns:repeat(12,1fr);gap:3px;margin-top:4px}.ow-month-labels div{display:grid;justify-items:center;gap:3px}.ow-month-labels small{font-size:.66rem;color:#7d7489}.ow-month-labels b{font-size:.86rem;color:#4e3a78}
++.ow-bars{display:grid;gap:11px}.ow-bar-row{display:grid;grid-template-columns:minmax(76px,1.3fr) minmax(45px,1.5fr) 30px;align-items:center;gap:9px;font-size:.82rem}.ow-bar-row span{overflow-wrap:anywhere}.ow-bar-row strong{text-align:right;color:#47375f}.ow-bar-track{height:8px;border-radius:8px;background:#f0edf4;overflow:hidden}.ow-bar-track i{display:block;height:100%;border-radius:8px}
++.ow-table-scroll,.ow-heat-scroll{overflow:auto;max-width:100%;margin-bottom:13px}.ow-table{border-collapse:collapse;font-size:.78rem;white-space:nowrap;width:100%}.ow-table td,.ow-table th{text-align:right;padding:10px 9px;border-bottom:1px solid #ebe6f1}.ow-table th{font-weight:650;color:#514562}.ow-table th:first-child{text-align:left;position:sticky;left:0;background:white;min-width:110px;box-shadow:2px 0 4px #2b18450a}.ow-table thead th{background:#f5f1fa}.ow-table thead th:first-child{background:#f5f1fa}.ow-table tbody tr:first-child{font-weight:750;background:#f8f6fb}
++.ow-heat-months{height:20px;position:relative;font-size:.66rem;color:#715f82}.ow-heat-months span{position:absolute;white-space:nowrap}.ow-heat-grid{display:grid;grid-template-rows:repeat(7,11px);grid-auto-flow:column;grid-auto-columns:11px;gap:3px;width:max-content}.ow-heat-cell,.ow-heat-blank{height:11px;width:11px;border-radius:2px;display:inline-block}.ow-heat-0{background:#eeeaf4}.ow-heat-1{background:#d8c8ef}.ow-heat-2{background:#b699df}.ow-heat-3{background:#8c6ac7}.ow-heat-4{background:#54358e}.ow-heat-legend{display:flex;align-items:center;gap:4px;color:#756a83;font-size:.73rem;justify-content:flex-end}
++.ow-quiz-tabs{display:flex;gap:4px;overflow:auto;padding:4px;background:#eae6f1;border-radius:13px;margin-bottom:16px}.ow-quiz-tabs small{font-size:.73rem;opacity:.7}.ow-quiz-intro{text-align:center;padding:18px 6px 26px}.ow-quiz-intro>strong{font-size:3.4rem;letter-spacing:-.06em;color:#65479d;line-height:1}.ow-quiz-intro p{margin:8px 0 15px}
++.ow-progress{display:grid;grid-template-columns:1fr auto;gap:8px;font-size:.8rem;color:#716585;margin-bottom:20px}.ow-progress>div{grid-column:1/-1;height:8px;border-radius:8px;background:#ede8f4;overflow:hidden}.ow-progress i{height:100%;display:block;background:#9372cd;border-radius:8px}
++.ow-choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;max-width:660px;margin:0 auto 20px}.ow-choice{display:flex;flex-direction:column;align-items:stretch;text-align:left;min-width:0;border:2px solid #e4dcec;border-radius:16px;padding:0;overflow:hidden;background:#fff;color:#342947;transition:border-color .15s,transform .15s}.ow-choice:hover{border-color:#9875d1;transform:translateY(-2px)}.ow-choice-art{height:clamp(165px,32vw,280px);display:grid;place-items:center;background:linear-gradient(140deg,#e0d5f3,#f6eafb);overflow:hidden}.ow-choice-art img{height:100%;width:100%;object-fit:contain;display:block}.ow-choice-art>span{font-size:5rem;font-weight:750;color:#9879c5}.ow-choice-info{padding:15px;display:flex;flex-direction:column;gap:7px;flex:1}.ow-choice-info strong{font-size:1.1rem;line-height:1.2;overflow-wrap:anywhere}.ow-choice-info small{font-size:.76rem;color:#756a82;line-height:1.4;overflow-wrap:anywhere}.ow-choice-info>span{margin-top:auto;display:block;text-align:center;font-size:.84rem;font-weight:700;background:#6c50a0;color:white;border-radius:9px;padding:10px}
++.ow-rank-list{display:grid;gap:8px;margin-bottom:15px}.ow-rank-row{display:grid;grid-template-columns:30px 51px minmax(0,1fr);align-items:center;gap:13px;border-bottom:1px solid #eeeaf4;padding:10px 0}.ow-position{font-size:1.55rem;color:#8f71bc;letter-spacing:-.045em;text-align:center}.ow-rank-row img,.ow-cover-placeholder{width:51px;height:66px;object-fit:cover;border-radius:7px;background:#ece4f7}.ow-cover-placeholder{display:grid;place-items:center;font-size:1.4rem;color:#9575c4;font-weight:700}.ow-rank-row strong{display:block;overflow-wrap:anywhere}.ow-rank-row small{display:block;color:#756c80;font-size:.76rem;margin-top:4px;overflow-wrap:anywhere}
++.ow-provisional{margin-top:16px;color:#675678;font-size:.87rem}.ow-provisional summary,.ow-footer summary{cursor:pointer;font-weight:650}.ow-notice{border:1px solid #e6d5a7;border-radius:10px;background:#fffae9;color:#70592a;padding:12px;font-size:.83rem;line-height:1.5}
++.ow-footer{margin-top:20px;border-top:1px solid #ded8ea;padding-top:20px}.ow-footer strong{color:#382e4c}.ow-footer p{color:#70667d;font-size:.83rem;line-height:1.55;margin:7px 0 12px}.ow-footer details{margin-top:16px;color:#635372;font-size:.82rem}.ow-status{color:#585181!important;min-height:1em}
++@media(max-width:620px){dialog.omni-wrapped{width:100%;height:100dvh;max-height:100dvh;border-radius:0;margin:0}.ow-top{height:calc(56px + env(safe-area-inset-top,0px));padding:env(safe-area-inset-top,0px) 15px 0}.ow-body{padding:16px 14px calc(26px + env(safe-area-inset-bottom,0px));scrollbar-gutter:auto}.ow-controls{gap:7px}.ow-controls-right{gap:5px}.ow-state{display:none}.ow-tabs button,.ow-quiz-tabs button{font-size:.77rem;padding:8px 9px}.ow-hero{min-height:220px;padding:25px 20px}.ow-hero p{font-size:.8rem}.ow-hero-stat span{font-size:.72rem}.ow-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.ow-metric{padding:14px 11px}.ow-metric span{font-size:.83rem}.ow-feature-grid{grid-template-columns:1fr;gap:12px}.ow-panel{padding:16px}.ow-month-labels{grid-template-columns:repeat(6,1fr);row-gap:8px}.ow-choices{gap:9px}.ow-choice-info{padding:10px}.ow-choice-info strong{font-size:.94rem}.ow-choice-art{height:175px}.ow-mini-rankings{gap:8px}.ow-mini-rankings>div{padding:11px}.ow-metrics-third{grid-template-columns:repeat(3,minmax(0,1fr))}.ow-metrics-third .ow-metric strong{font-size:1.4rem}}
+diff --git a/tests/wrapped.mjs b/tests/wrapped.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/wrapped.mjs
+@@ -0,0 +1,62 @@
++import assert from 'node:assert/strict';
++import {buildYearWrap,availableYears,createQuiz,quizProgress} from '../wrapped-core.js';
++const items=[
++{id:'m',sourceType:'movie',type:'movie',title:'Film A',date:'2026-01-01',genres:['Comedy','Action'],runtimeMinutes:100,releaseDate:'1999-01-01',provider:'tmdb',providerId:'1'},
++{id:'t',sourceType:'tv',type:'tv',title:'Show A',genres:['Action & Adventure'],tvMeta:{episodeRuntimeMinutes:40},provider:'tmdb',providerId:'2'},
++{id:'b',sourceType:'book',type:'book',title:'Book A',progress:{readingPeriods:[{startDate:'2025-12-30',endDate:'2026-01-03'},{startDate:'2026-01-01',endDate:'2026-01-02'}],totalPages:250},completedAt:'2026-01-03',genres:['Fiction']},
++{id:'r',sourceType:'restaurant',type:'food',title:'Cafe A',raw:{primaryType:'thai_restaurant'}},
++{id:'e',sourceType:'event',type:'event',title:'Scheduled only',date:'2026-03-01',queueCalendarScheduled:true,calendarTracked:false},
++{id:'w',sourceType:'movie',type:'movie',title:'Watchlist only',date:'2026-04-01',queueStatus:'tbr'},
++{id:'u',sourceType:'activity',type:'activity',title:'Vacation',activityMeta:{startDate:'2026-02-27',endDate:'2026-03-02'}},
++{id:'p',sourceType:'book',title:'Paused book',progress:{readingPeriods:[{startDate:'2026-06-01',endDate:'2026-06-03'}]}},
++{id:'x',sourceType:'other',type:'custom-thing',typeLabel:'Crafts',title:'Pottery',date:'2026-05-03'},
++{id:'y',sourceType:'youtube',type:'workout',typeLabel:'Workouts',title:'Training',date:'2026-03-04'},
++];
++const history=[
++{id:'1',sourceItemId:'m',kind:'movie-watched',date:'2026-01-01',rating:0},
++{id:'2',sourceItemId:'m',kind:'movie-watched',date:'2026-02-01',rewatch:true,rating:5},
++{id:'3',sourceItemId:'t',kind:'episode-watched',date:'2026-01-02',seasonNumber:1,episodeNumber:1},
++{id:'4',sourceItemId:'t',kind:'episode-watched',date:'2026-02-02',seasonNumber:1,episodeNumber:2},
++{id:'5',sourceItemId:'t',kind:'episode-watched',date:'2026-02-02',seasonNumber:1,episodeNumber:2,rewatch:true},
++{id:'6',sourceItemId:'t',kind:'episode-watched',date:'',createdAt:'2026-03-01',imported:true},
++{id:'7',sourceItemId:'r',kind:'restaurant-visit',date:'2026-04-01'},
++{id:'8',sourceItemId:'r',kind:'restaurant-visit',date:'2026-04-01'},
++{id:'9',sourceItemId:'m',kind:'movie-watched',date:'2025-11-11'},
++{id:'10',sourceItemId:'m',kind:'movie-watched',date:'2026-12-25'},
++{id:'11',sourceItemId:'removed',kind:'movie-watched',type:'movie',title:'Deleted library film',date:'2026-08-10'},
++{id:'12',sourceItemId:'removed',kind:'movie-watched',type:'movie',title:'Deleted library film',date:'2026-03-01',showOnCalendar:false},
++{id:'13',sourceItemId:'t',kind:'series-watched',date:'2026-08-03'}
++];
++const w=buildYearWrap({year:2026,items,history,today:'2026-12-24'});
++assert.equal(w.counts.movies,2);assert.equal(w.counts.moviePlays,4);
++assert.equal(w.counts.tv,1);assert.equal(w.counts.episodes,3);assert.equal(w.counts.uniqueEpisodes,2);
++assert.equal(w.counts.books,2);assert.equal(w.counts.booksFinished,1);assert.equal(w.counts.pages,250);
++assert.equal(w.counts.readingDays,6);assert.equal(w.counts.restaurants,1);assert.equal(w.counts.visits,2);
++assert.equal(w.counts.runtimeKnown,5);assert.equal(w.counts.minutes,320);
++assert.equal(w.counts.undatedHistory,1);assert.equal(w.counts.rewatches,2);
++assert.equal(w.monthly[0].total,5);assert.equal(w.monthly[1].metrics.episodes,2);
++assert.equal(w.monthly[1].uniqueTitles['TV shows'],1);assert.equal(w.monthly[3].metrics.visits,2);
++assert.equal(w.monthly[11].total,0);assert.equal(w.monthly.reduce((n,m)=>n+m.total,0),w.totalLogs);
++assert.equal(w.screenGenres.find(x=>x.label==='Action').count,2);
++assert.equal(w.cuisines[0].label,'Thai Restaurant');assert.equal(w.ratings.average,5);
++assert(!w.titles.some(t=>['Scheduled only','Watchlist only'].includes(t.title)));
++assert(w.typeCounts.some(t=>t.label==='Crafts'));assert(w.typeCounts.some(t=>t.label==='Workouts'));
++assert.deepEqual(availableYears(items,history,'2026-12-24'),[2026,2025]);
++assert.equal(buildYearWrap({year:2025,items,history,today:'2026-12-24'}).counts.readingDays,2);
++assert.equal(buildYearWrap({year:2024,items,history,today:'2026-12-24'}).totalLogs,0);
++// Exact top-five under consistent preferences, for small and large pools.
++for(const n of [0,1,2,5,6,30,250]) {
++  const pool=Array.from({length:n},(_,i)=>({id:String(i),title:'Title '+i}));
++  const q=createQuiz(pool);
++  let p=quizProgress(q);
++  while(!p.done){q.choices.push([...p.pair].sort((a,b)=>Number(b.id)-Number(a.id))[0].id);p=quizProgress(q);}
++  assert.deepEqual(p.top.map(c=>Number(c.id)),Array.from({length:Math.min(n,5)},(_,i)=>n-1-i));
++  assert(q.choices.length<=3*n);
++  if(q.choices.length){q.choices.pop();assert(!quizProgress(q).done);}
++}
++console.log('PASS: dated-only counting, repeated plays/visits, year boundaries, overlap, custom types, metadata, monthly series, and exact/resumable top-five comparisons.');
++import {mergeCloudState} from '../cloud-merge.js';
++const a={wrapped:{2026:{quizzes:{movie:'movie'}}}}, b={wrapped:{2026:{quizzes:{tv:'tv'},archive:'archive'},2025:{archive:'old'}}};
++assert.deepEqual(mergeCloudState({},a,b).wrapped,{2025:{archive:'old'},2026:{archive:'archive',quizzes:{movie:'movie',tv:'tv'}}});
++assert.deepEqual(mergeCloudState(a,a,{}).wrapped,a.wrapped);
++console.log('PASS: independent first-use years and category quiz changes merge; older cloud payload does not erase wraps.');
+diff --git a/tests/wrapped-ui.mjs b/tests/wrapped-ui.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/wrapped-ui.mjs
+@@ -0,0 +1,38 @@
++// A dependency-free integration smoke test of the DOM event/controller layer.
++// This uses a small test double, not a real browser or visual test.
++import assert from 'node:assert/strict';
++import {installWrapped} from '../wrapped-ui.js';
++import {localToday} from '../wrapped-core.js';
++class FakeElement {
++  constructor(){this.listeners={};this.dataset={};this.innerHTML='';this.scrollTop=0;this.open=false;}
++  addEventListener(name,fn){this.listeners[name]=fn;}
++  setAttribute(){}
++  querySelector(){return this.body;}
++  showModal(){this.open=true;}
++  close(){this.open=false;}
++}
++const button=new FakeElement();const dialog=new FakeElement();dialog.body=new FakeElement();
++globalThis.document={querySelectorAll:()=>[button],createElement:()=>dialog,body:{append(){}}};
++globalThis.confirm=()=>true;
++const today=localToday(),year=Number(today.slice(0,4)),older=String(year-1)+'-02-01';
++const items=Array.from({length:8},(_,i)=>({id:'m'+i,sourceType:'movie',type:'movie',title:'Movie '+i,date:today,queueStatus:'library'}));
++let saved={};
++installWrapped({getData:()=>({items,history:[{id:'old',kind:'movie-watched',title:'Older movie',date:older}]}),getSaved:()=>saved,save:async(y,p)=>{
++ const next={...saved[y]};if(p.archive)next.archive=p.archive;if(p.quizType)next.quizzes={...next.quizzes,[p.quizType]:p.quiz};saved={...saved,[y]:next};
++}});
++button.listeners.click();assert(dialog.open);assert.match(dialog.body.innerHTML,/8 activity entries/);
++const click=dataset=>dialog.listeners.click({target:{closest:()=>({dataset})}});
++const change=(owSelect,value)=>dialog.listeners.change({target:{dataset:{owSelect},value}});
++await click({owTab:'monthly'});assert.match(dialog.body.innerHTML,/Monthly activity/);change('filter',':moviePlays');assert.match(dialog.body.innerHTML,/Movie watch logs/);
++await click({owTab:'ranking'});await click({ow:'start-quiz'});
++for(let i=0;i<30;i++){
++ const match=dialog.body.innerHTML.match(/data-ow-choice="([^"]+)"/);
++ if(!match)break;await click({owChoice:match[1]});
++}
++assert.match(dialog.body.innerHTML,/Your .* movies ranking/);
++assert.equal((dialog.body.innerHTML.match(/class="ow-rank-row"/g)||[]).length,5);
++await click({ow:'archive'});assert.match(dialog.body.innerHTML,/Saved snapshot/);
++change('year',String(year-1));await click({owTab:'overview'});assert.match(dialog.body.innerHTML,/1 activity entry/);
++change('year',String(year));assert.match(dialog.body.innerHTML,/Saved snapshot/);
++await click({ow:'close'});assert(!dialog.open);
++console.log('PASS: Wrapped controller renders monthly filter, pair comparisons, ranking, archived year and reopening.');

@@ -1,3 +1,4 @@
+import { installWrapped } from './wrapped-ui.js';
 import { mergeCloudState, recoverCloudState } from './cloud-merge.js';
 import { disableReleasePush } from './release-push.js';
 import { TrackerAPI } from './api.js?v=omni-clean-108';
@@ -184,6 +185,7 @@ const attachmentCoverObjectUrls = new Map();
 
 
 const state = {
+  wrapped: {},
   items: loadJSON(ITEMS_KEY, []),
   settings: API_CONFIG,
   cache: loadJSON(CACHE_KEY, {}),
@@ -614,9 +616,9 @@ function bindAuthEvents() {
   els.continueLocalButton?.addEventListener('click', async () => {
     localOnlyMode = true;
     await hydrateLargeLocalState();
+    state.wrapped = await loadLargeState('wrapped:local').catch(() => ({})) || {};
     unlockApp();
     startAppOnce();
-    loadLargeState(`sync-recovery:${user.id}`).then(backup => { if (backup && currentUser?.id === user.id) showSyncRecoveryBackup(backup); }).catch(console.warn);
   });
   els.signOutButton?.addEventListener('click', handleSignOut);
 }
@@ -1517,6 +1519,29 @@ function init() {
   state.calendarWeekStart = startOfWeek(now);
 
   bindEvents();
+  installWrapped({
+    getData: () => ({ items: state.items, history: state.history }),
+    getSaved: () => state.wrapped,
+    save: async (year, patch) => {
+      const previous = state.wrapped;
+      const prior = previous[year] || {};
+      const next = { ...prior };
+      if (patch.archive !== undefined) next.archive = patch.archive;
+      if (patch.quizType) next.quizzes = { ...(prior.quizzes || {}), [patch.quizType]: patch.quiz };
+      state.wrapped = { ...previous, [year]: next };
+      try {
+        if (localOnlyMode || !currentUser) await saveLargeState('wrapped:local', state.wrapped);
+        else {
+          const backupWrite = saveLargeState(`wrapped:${currentUser.id}`, state.wrapped).catch(error => console.warn('Could not back up Wrapped:', error));
+          scheduleCloudSync();
+          await Promise.all([profileCacheWrite, backupWrite]);
+        }
+      } catch (error) {
+        state.wrapped = previous;
+        throw error;
+      }
+    }
+  });
   document.addEventListener('omni:add-content', () => {
     if (!document.body.classList.contains('auth-locked')) openItemModal('', document.body.dataset.appView === 'upnext' ? 'upnext' : 'library');
   });
@@ -4457,7 +4482,8 @@ function tvHistoryRecord(item, episode, seasonNumber, episodeNumber) {
     provider: item.provider,
     providerId: item.providerId,
     seasonNumber,
-    episodeNumber
+    episodeNumber,
+    runtimeMinutes: Number(episode.runtime || 0)
   };
 }
 
@@ -17587,6 +17613,7 @@ function saveHistory() {
 function buildCloudState() {
   return {
     version: CLOUD_STATE_VERSION,
+    wrapped: state.wrapped,
     items: state.items,
     history: state.history,
     customTypes: state.customTypes,
@@ -17605,6 +17632,7 @@ function buildCloudState() {
 
 function hasMeaningfulLocalState(snapshot = buildCloudState()) {
   return Boolean(
+    Object.keys(snapshot.wrapped || {}).length ||
     snapshot.items?.length ||
     snapshot.history?.length ||
     snapshot.customTypes?.length ||
@@ -17621,6 +17649,13 @@ function hasMeaningfulLocalState(snapshot = buildCloudState()) {
 }
 
 async function persistCloudStateLocally(snapshot) {
+  // Account-scoped backup protects saved years locally if a legacy app build
+  // writes a cloud snapshot that predates the Wrapped field.
+  const wrapCacheKey = currentUser?.id ? `wrapped:${currentUser.id}` : null;
+  state.wrapped = snapshot?.wrapped && typeof snapshot.wrapped === 'object' && !Array.isArray(snapshot.wrapped)
+    ? snapshot.wrapped
+    : (wrapCacheKey ? await loadLargeState(wrapCacheKey).catch(() => null) : null) || {};
+  if (wrapCacheKey) await saveLargeState(wrapCacheKey, state.wrapped).catch(error => console.warn('Could not cache Wrapped:', error));
   state.items = Array.isArray(snapshot?.items) ? snapshot.items : [];
   state.history = Array.isArray(snapshot?.history) ? snapshot.history : [];
   state.customTypes = Array.isArray(snapshot?.customTypes) ? snapshot.customTypes : [];
@@ -17839,6 +17874,7 @@ async function refreshCloudProfile() {
 }
 
 function clearLocalSyncedState() {
+  state.wrapped = {};
   [ITEMS_KEY, HISTORY_KEY, CUSTOM_TYPES_KEY, ALBUMS_KEY, TYPE_USAGE_KEY, PHOTO_UPLOAD_LOG_KEY, DISCOVER_PREFS_KEY, STICKER_PREFS_KEY, STREAK_PREFS_KEY, LIBRARY_PREFS_KEY].forEach(key => {
     localStorage.removeItem(key);
   });

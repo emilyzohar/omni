@@ -19,7 +19,25 @@ export function mergeCloudState(base, local, remote) {
     }
     return l;
   }
-  return merge(base,local,remote);
+  const result=merge(base,local,remote);
+  // Wrapped has independent year/category keys. Treat missing containers as
+  // empty on first use; archive and quiz payloads are atomic JSON strings.
+  if (local?.wrapped || remote?.wrapped || base?.wrapped) {
+    const b=base?.wrapped||{}, l=local?.wrapped||b, r=remote?.wrapped||b;
+    const wrapped={};
+    for(const year of new Set([...Object.keys(b),...Object.keys(l),...Object.keys(r)])){
+      const by=b[year]||{}, ly=l[year]||by, ry=r[year]||by;
+      const next={};
+      const archive=merge(by.archive,ly.archive,ry.archive);
+      if(archive!==undefined)next.archive=archive;
+      const bq=by.quizzes||{}, lq=ly.quizzes||{}, rq=ry.quizzes||{};
+      const quizzes=merge(bq,lq,rq);
+      if(Object.keys(quizzes).length)next.quizzes=quizzes;
+      wrapped[year]=next;
+    }
+    result.wrapped=wrapped;
+  }
+  return result;
 }
 
 // Legacy caches have no common ancestor. Recover conservatively: retain both
