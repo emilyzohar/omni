@@ -1,7 +1,10 @@
+import { isLocalPreview, legacyDestination } from './preview-environment.js';
 import './notifications.js';
 import './release-push.js';
 const Browser={open:async({url})=>{window.open(url,'_blank','noopener,noreferrer');}};
 const native = true;
+const destination = legacyDestination(location.href);
+if (destination) location.replace(destination);
 document.body.classList.add(native ? 'native-app' : 'web-app');
 const add = document.querySelector('[data-app-add]');
 function syncAdd() { if (add) add.disabled = document.body.dataset.appReady !== 'true'; }
@@ -18,14 +21,6 @@ if (native) {
     if (selected) link.setAttribute('aria-current','page');
   });
 }
-function restoreSocialTab() {
-  if (document.body.dataset.appReady !== 'true' || document.body.dataset.appView !== 'social') return;
-  const tab = new URLSearchParams(location.search).get('tab') || (native ? sessionStorage.getItem('omni.socialTab') : null);
-  if (tab) document.querySelector(`[data-social-tab="${CSS.escape(tab === 'people' ? 'following' : tab)}"]`)?.click();
-}
-document.querySelectorAll('[data-social-tab]').forEach(button=>button.addEventListener('click',()=>{if(native)sessionStorage.setItem('omni.socialTab',button.dataset.socialTab);}));
-restoreSocialTab();
-new MutationObserver(restoreSocialTab).observe(document.body,{attributes:true,attributeFilter:['data-app-ready']});
 if (native) {
   document.body.classList.add('native-app');
   document.addEventListener('click', event => {
@@ -40,7 +35,7 @@ if (native) {
 }
 {
   // Service workers are for the website; native apps ship their assets locally.
-  if ('serviceWorker' in navigator && window.isSecureContext) {
+  if (!isLocalPreview(location.hostname) && 'serviceWorker' in navigator && window.isSecureContext) {
     let refreshingVersion = false;
     const hadController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -71,5 +66,5 @@ if (native) {
 function syncModalLock() { document.body.classList.toggle('modal-open', Boolean(document.querySelector('dialog[open]'))); }
 new MutationObserver(syncModalLock).observe(document.body,{subtree:true,attributes:true,attributeFilter:['open']});
 syncModalLock();
-// Keep old calendar bookmarks on the combined Up Next page.
-if (document.body.dataset.appView === 'calendar') location.replace(new URL('index.html#track', location.href));
+// Old single-page bookmarks are mapped to the original multi-page routes above.
+

@@ -1,0 +1,92 @@
+/* Only newly introduced controls. Original style.css, app-shell.css, ui.css and calendar icons are unchanged. */
+#dailyCategoryField[hidden], #releaseFilters[hidden], #discoverSearchForm[hidden], #discoverFeedSentinel[hidden], #stats[hidden] {display:none!important}
+.discover-card-actions:has([data-daily-vote]) {display:flex; flex-wrap:wrap; align-items:center; gap:5px}
+.discover-card-actions [data-daily-vote] {min-width:34px;padding:6px!important;display:inline-flex;justify-content:center;align-items:center}
+.discover-card-actions [data-daily-vote][aria-pressed="true"] {background:#394970;color:white;border-color:#394970}
+[data-open-wrapped] svg {vertical-align:middle;margin-right:4px}
+
+/* Inactive controls remain legible against the original light surfaces. */
+.discover-mode-tab:not(.is-active), .queue-tab:not(.is-active),
+.library-folder-tab:not(.is-active):not([aria-pressed="true"]),
+.track-settings-tab:not(.is-active), .discover-mode-tab[aria-selected="false"],
+.queue-tab[aria-selected="false"], .library-folder-tab[aria-selected="false"],
+.ow-tabs button:not(.ow-active), .ow-quiz-tabs button:not(.ow-active) {
+  color:#202127 !important;
+}
+.app-bottom-nav a:not([aria-current="page"]) {color:#202127;}
+body[data-app-view="personal-upcoming"] #track,
+body[data-app-view="personal-upcoming"] .queue-tabs {display:none!important;}
+body[data-app-view="personal-upcoming"] #upnext {display:block;}
+/* Collections retired from the interface; previously saved data remains intact. */
+.library-card-album-button,.library-detail-mobile-collection-button {display:none!important;}
+#stats .stats-heading h1 {font-size:clamp(1.5rem,3vw,2.4rem);}
+[data-open-wrapped]:disabled {color:#202127;opacity:.75;cursor:default;}
+/* Override stale dark-control styling even during background transitions. */
+body :is(.discover-mode-tab:not(.is-active),.queue-tab:not(.is-active),
+.library-folder-tab:not(.is-active):not([aria-pressed="true"]),
+.track-settings-tab:not(.is-active),.queue-toggle-button:not(.is-selected),
+.status-choice-button:not(.is-selected):not([aria-pressed="true"]),
+.explicit-status-picker .status-text-button:not(.is-selected),
+.ow-tabs button:not(.ow-active),.ow-quiz-tabs button:not(.ow-active)) {
+  color:#202127!important;
+  -webkit-text-fill-color:#202127!important;
+}
+body :is(.discover-mode-tab:not(.is-active),.queue-tab:not(.is-active),
+.library-folder-tab:not(.is-active):not([aria-pressed="true"]),
+.track-settings-tab:not(.is-active),.queue-toggle-button:not(.is-selected),
+.status-choice-button:not(.is-selected):not([aria-pressed="true"]),
+.explicit-status-picker .status-text-button:not(.is-selected),
+.ow-tabs button:not(.ow-active),.ow-quiz-tabs button:not(.ow-active)) :is(span,strong,small,b,i,em,svg) {
+  color:inherit!important;
+  -webkit-text-fill-color:inherit!important;
+}
+
+/* Repeat actions reuse Omni's existing muted button treatment and original cards. */
+.omni-repeat-action{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:35px;border:1px solid #d8d9de;border-radius:999px;background:#fff;color:#202127!important;-webkit-text-fill-color:#202127!important;font-size:.78rem;font-weight:650;cursor:pointer;padding:7px 11px;white-space:normal;text-align:center}
+.omni-repeat-action svg{flex:none;width:15px;height:15px}
+.omni-repeat-action:hover{background:#edf0f6;border-color:#a0acc8}
+.omni-repeat-mini{font-size:.72rem;padding:5px 8px;min-height:29px}
+.omni-repeat-strip{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:11px 0 15px}
+.omni-repeat-primary{background:#394970;border-color:#394970;color:#fff!important;-webkit-text-fill-color:#fff!important}
+.omni-repeat-primary:hover{background:#2e3d60}
+.omni-repeat-summary{font-size:.78rem;color:var(--muted,#696c75)}
+.omni-repeat-history{font-size:.78rem}
+.omni-consumption-modal{width:min(520px,calc(100% - 24px))}
+.omni-consumption-modal .item-form{gap:12px}
+.omni-consumption-buttons{display:flex;align-items:center;gap:10px}
+.omni-consumption-history{margin-top:20px;border-top:1px solid #dfe0e4;padding-top:14px}
+.omni-consumption-history h3{font-size:1rem;margin:0 0 7px}
+.omni-consumption-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 0;border-bottom:1px solid #e6e6e9}
+.omni-consumption-row>div{display:grid;gap:3px;min-width:0}
+.omni-consumption-row strong{font-size:.86rem;overflow-wrap:anywhere}
+.omni-consumption-row small{font-size:.72rem;color:#6b6d77}
+.omni-repeat-remove{color:#8b3039!important;-webkit-text-fill-color:#8b3039!important;font-size:.76rem;white-space:nowrap}
+.omni-consumption-notice{position:fixed;z-index:3000;left:50%;bottom:calc(var(--app-nav-height,66px) + 15px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:#fff;border:1px solid #d8d9de;box-shadow:0 5px 25px #20212721;border-radius:12px;padding:10px 13px;display:flex;align-items:center;gap:11px;max-width:min(560px,calc(100% - 28px));width:max-content;font-size:.83rem;color:#202127!important}
+dialog>.omni-consumption-notice{position:sticky;left:auto;bottom:0;transform:none;margin:12px auto 0;width:100%;max-width:100%}
+.omni-consumption-notice span{min-width:0;overflow-wrap:anywhere;flex:1}
+.omni-consumption-notice [data-undo-consumption]{color:#394970!important;font-weight:700}
+.omni-consumption-dismiss{font-size:1.2rem;line-height:1;padding:3px}
+.omni-history-repeat-action{margin:0 0 8px}
+/* Existing recipe details are reused rather than duplicated. Keep the title and
+   date editable and expose recipe resources without enabling accidental edits. */
+.omni-recipe-reuse-panel{margin:7px 0 11px;border:1px solid #dce0e7;background:#f8f9fb;border-radius:10px;padding:10px;color:#202127}
+.omni-recipe-reuse-panel p{font-size:.76rem;line-height:1.35;margin:6px 0;color:#626773}
+.omni-recipe-match{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.omni-recipe-match>div{display:grid;min-width:0;gap:3px}
+.omni-recipe-match strong{font-size:.72rem;color:#394970}
+.omni-recipe-match span{font-size:.91rem;font-weight:650;overflow-wrap:anywhere}
+.omni-recipe-suggestions{display:grid;gap:2px}
+.omni-recipe-suggestions button{display:grid;gap:4px;text-align:left;background:#fff;color:#202127!important;-webkit-text-fill-color:#202127!important;border:1px solid #e2e4ea;border-radius:7px;padding:8px 10px}
+.omni-recipe-suggestions button:hover,.omni-recipe-suggestions button:focus-visible{background:#e8edf6}
+.omni-recipe-suggestions button strong{font-size:.85rem;overflow-wrap:anywhere}
+.omni-recipe-suggestions button span{font-size:.72rem;color:#636873}
+.omni-recipe-links{display:flex;gap:5px 10px;flex-wrap:wrap;margin-top:8px}
+.omni-recipe-links a{font-size:.78rem;color:#394970;text-decoration:underline;overflow-wrap:anywhere}
+.omni-recipe-reuse-mode #itemAttachmentsDisclosure :is(.attachment-remove,.attachment-upload-button,.link-editor){display:none!important}
+.omni-recipe-reuse-mode :is(#itemDateOptionsDisclosure,#itemStatusPicker,#itemFindSourceDisclosure){display:none!important}
+@media(max-width:600px){.omni-repeat-action{min-height:36px}.omni-consumption-notice{font-size:.76rem;gap:7px}}
+.omni-inline-undo,.omni-original-unmark{font-size:.83rem;color:var(--text,#202126)!important;text-decoration:underline;}
+.omni-original-unmark{margin-top:.6rem;align-self:flex-start;}
+.episode-check-button.is-checked svg{width:17px;height:17px;vertical-align:middle;}
+
+#tvMarkAllWatched[hidden]{display:none!important}

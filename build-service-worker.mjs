@@ -24,7 +24,7 @@ export function webAppServiceWorker(){
      const values=(rel?.[1]||rel?.[2]||rel?.[3]||'').toLowerCase().split(/\s+/);
      return values.some(v=>['manifest','apple-touch-icon'].includes(v))?'':tag;
     });
-    html=html.replace(/<\/head\s*>/i,'<link rel="manifest" href="/omni/manifest.webmanifest">\n<link rel="apple-touch-icon" href="/omni/icons/icon-192.png">\n</head>');
+    html=html.replace(/<\/head\s*>/i,'<link rel="manifest" href="./manifest.webmanifest">\n<link rel="apple-touch-icon" href="./icons/icon-192.png">\n</head>');
     writeFileSync(page,html);
    }
    const files=walk(out).filter(f=>/\.(?:html|js|css|woff2?|png|svg|webmanifest)$/.test(f)&&relative(out,f)!=='sw.js').sort();

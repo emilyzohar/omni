@@ -1,10 +1,11 @@
+import { isLocalPreview } from './preview-environment.js';
 import { supabase } from './supabase.js?v=omni-clean-108';
 import { PUBLIC_RUNTIME_CONFIG } from './runtime-config.js';
 import { releaseWatches } from './release-watches.js';
 const buttons=[...document.querySelectorAll('[data-release-alerts]')];
 let items=[],timer;
 function status(text){document.querySelectorAll('[data-release-alert-status]').forEach(n=>n.textContent=text);}
-const supported=()=>window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const supported=()=>!isLocalPreview(location.hostname) && window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 async function registration(){
  if(!supported())throw Error('Open Omni from its Home Screen icon to enable push notifications.');
  const reg=await navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'});
@@ -60,7 +61,7 @@ buttons.forEach(b=>b.addEventListener('click',async()=>{
 }));
 document.addEventListener('omni:release-watchlist',e=>{items=e.detail||[];clearTimeout(timer);timer=setTimeout(()=>sync().catch(e=>status(`Watchlist sync failed: ${e.message}`)),700);});
 supabase?.auth.onAuthStateChange(()=>{setTimeout(()=>sync().catch(()=>{}),0);});
-if(supported())render();else buttons.forEach(b=>{b.hidden=false;});
+if(supported())render();else buttons.forEach(b=>{b.hidden=false;if(isLocalPreview(location.hostname)){b.disabled=true;b.title='Release push alerts require the hosted app';}});
 
 window.addEventListener('online',()=>sync().catch(e=>status(`Alert sync failed: ${e.message}`)));
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')sync().catch(e=>status(`Alert sync failed: ${e.message}`));});

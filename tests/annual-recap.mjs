@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import {annualArchivePlan,wrappedYears,readArchive,yearStory,buildYearWrap} from '../wrapped-core.js';
+const items=[{id:'m',sourceType:'movie',title:'A film',genres:['Comedy'],date:'2026-12-31',queueStatus:'library'},{id:'b',sourceType:'book',title:'A book',date:'2025-02-01',completedAt:'2025-02-03'}];
+const history=[{id:'e1',sourceItemId:'show',kind:'episode-watched',date:'2026-08-01',title:'A show'},{id:'e2',sourceItemId:'show',kind:'episode-watched',date:'2026-08-02',title:'A show'},{id:'future',kind:'movie-watched',date:'2027-01-01',title:'Future film'}];
+const data={items,history};
+assert.deepEqual(wrappedYears({...data,today:'2026-12-17'}),[2025]);
+assert.deepEqual(wrappedYears({...data,today:'2026-12-18'}),[2026,2025]);
+assert.deepEqual(wrappedYears({...data,today:'2027-01-01'}),[2026,2025]);
+let saved={};
+function apply(today){
+ const updates=annualArchivePlan({...data,saved,today});
+ for(const {year,archive} of updates)saved[year]={...saved[year],archive};
+ return updates;
+}
+assert.deepEqual(apply('2026-12-17').map(x=>x.year),[2025]);
+assert.equal(apply('2026-12-30').length,0);
+saved[2026]={quizzes:{movie:'preserved'}};
+assert.deepEqual(apply('2026-12-31').map(x=>x.year),[2026]);
+assert.equal(readArchive(saved[2026].archive,2026).archiveStatus,'provisional');
+assert.equal(readArchive(saved[2026].archive,2026).counts.episodes,2);
+assert.equal(readArchive(saved[2026].archive,2026).counts.movies,1);
+assert.equal(apply('2026-12-31').length,0);
+history.push({id:'e3',sourceItemId:'show',kind:'episode-watched',date:'2026-12-31',title:'A show'});
+assert.equal(apply('2026-12-31').length,1);
+assert.equal(apply('2027-01-01').length,1);
+const final=readArchive(saved[2026].archive,2026);
+assert.equal(final.asOf,'2026-12-31');assert.equal(final.archiveStatus,'final');assert.equal(final.counts.episodes,3);
+assert.equal(saved[2026].quizzes.movie,'preserved');
+history.push({id:'new',kind:'movie-watched',date:'2026-12-15',title:'Late historical edit'});
+assert.equal(apply('2027-02-01').length,0);
+assert.equal(readArchive(saved[2026].archive,2026).totalLogs,final.totalLogs);
+assert.equal(annualArchivePlan({...data,saved:{},today:'2027-01-01'}).find(x=>x.year===2026).archive.includes('"archiveStatus":"final"'),true);
+assert(yearStory(final).some(x=>x.feature==='Comedy'));
+assert(yearStory(final).some(x=>x.feature==='A show'));
+assert.deepEqual(yearStory(buildYearWrap({year:2022,today:'2022-12-31'})),[]);
+console.log('PASS: date gating, automatic Dec 31 snapshot, catch-up, frozen archive, quiz preservation, editorial facts.');
+
+import {mergeCloudState} from '../cloud-merge.js';
+const provisional=JSON.stringify({...final,archiveStatus:'provisional'});
+const finalString=JSON.stringify(final);
+const oldDevice={wrapped:{2026:{archive:provisional,quizzes:{book:'q'}}}};
+const syncedDevice={wrapped:{2026:{archive:finalString}}};
+const merged=mergeCloudState({},oldDevice,syncedDevice);
+assert.equal(merged.wrapped[2026].archive,finalString);
+assert.equal(merged.wrapped[2026].quizzes.book,'q');
+console.log('PASS: delayed provisional saves cannot replace a finalized archive.');

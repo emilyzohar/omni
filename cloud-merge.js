@@ -28,7 +28,10 @@ export function mergeCloudState(base, local, remote) {
     for(const year of new Set([...Object.keys(b),...Object.keys(l),...Object.keys(r)])){
       const by=b[year]||{}, ly=l[year]||by, ry=r[year]||by;
       const next={};
-      const archive=merge(by.archive,ly.archive,ry.archive);
+      let archive=merge(by.archive,ly.archive,ry.archive);
+      const archiveStatus=value=>{try{return JSON.parse(value)?.archiveStatus;}catch{return null;}};
+      if(archiveStatus(ly.archive)==='final'&&archiveStatus(ry.archive)==='provisional') archive=ly.archive;
+      else if(archiveStatus(ry.archive)==='final'&&archiveStatus(ly.archive)==='provisional') archive=ry.archive;
       if(archive!==undefined)next.archive=archive;
       const bq=by.quizzes||{}, lq=ly.quizzes||{}, rq=ry.quizzes||{};
       const quizzes=merge(bq,lq,rq);
@@ -36,6 +39,13 @@ export function mergeCloudState(base, local, remote) {
       wrapped[year]=next;
     }
     result.wrapped=wrapped;
+  }
+  for (const field of ['dailyBatches','dailyVotes']) {
+    if (base?.discoverPrefs?.[field] || local?.discoverPrefs?.[field] || remote?.discoverPrefs?.[field]) {
+      result.discoverPrefs ||= {};
+      const b=base?.discoverPrefs?.[field]||{};
+      result.discoverPrefs[field]=merge(b,local?.discoverPrefs?.[field]||b,remote?.discoverPrefs?.[field]||b);
+    }
   }
   return result;
 }

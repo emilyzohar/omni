@@ -7,7 +7,7 @@ export function fixManifestLinks(html){
  });
  html=html.replace(/<meta\b[^>]*\bname\s*=\s*["']mobile-web-app-capable["'][^>]*>\s*/gi,'');
  if(!/<\/head\s*>/i.test(html))throw Error('Missing closing head tag');
- return html.replace(/<\/head\s*>/i,'<link rel="manifest" href="/omni/manifest.webmanifest">\n<link rel="apple-touch-icon" href="/omni/icons/icon-192.png">\n<meta name="mobile-web-app-capable" content="yes">\n</head>');
+ return html.replace(/<\/head\s*>/i,'<link rel="manifest" href="./manifest.webmanifest">\n<link rel="apple-touch-icon" href="./icons/icon-192.png">\n<meta name="mobile-web-app-capable" content="yes">\n</head>');
 }
 for(const name of ['index','calendar','discover','social','library']){
  const file=`${name}.html`;writeFileSync(file,fixManifestLinks(readFileSync(file,'utf8')));

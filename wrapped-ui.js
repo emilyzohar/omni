@@ -1,4 +1,4 @@
-import { availableYears, buildYearWrap, createQuiz, quizProgress, QUIZ_TYPES, MONTHS, localToday } from './wrapped-core.js';
+import { wrappedYears, readArchive, visibleWrappedTypes, yearStory, tasteBreakdowns, wrapEntries, groupWrapEntries, FULL_MONTHS, buildYearWrap, createQuiz, quizProgress, QUIZ_TYPES, MONTHS, localToday } from './wrapped-core.js';
 
 const esc = v => String(v??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const num = v => Number(v||0).toLocaleString();
@@ -24,19 +24,40 @@ function showTitle(c, rank) {
   const image=safeImage(c.image);
   return '<div class="ow-rank-row"><b class="ow-position">'+rank+'</b>'+(image?'<img loading="lazy" src="'+esc(image)+'" alt="">':'<span class="ow-cover-placeholder" aria-hidden="true">'+esc(c.title.slice(0,1))+'</span>')+'<div><strong>'+esc(c.title)+'</strong><small>'+esc([c.subtitle,c.releaseYear].filter(Boolean).join(' · ')||c.category||'')+'</small></div></div>';
 }
-function lineChart(w,filter){
-  const points=w.monthly.map(m=>monthValue(m,filter));
-  const max=Math.max(1,...points);const step=Math.max(1,Math.ceil(max/4));const top=step*4;
+const seriesColors=['#6a48af','#147c8c','#bd4d34','#3872bd','#94751d','#9c4479','#38774c','#48566b','#b46222','#824b38','#3c7772','#7646a0'];
+const seriesFor=w=>visibleWrappedTypes(w).sort((a,b)=>a.label.localeCompare(b.label)).map((r,i)=>({...r,color:seriesColors[i%seriesColors.length],values:w.monthly.map(m=>m.types[r.label]||0)}));
+const pointData=(month,categories)=>esc(JSON.stringify({month,categories}));
+function lineChart(w,hidden){
+  const all=seriesFor(w),series=all.filter(r=>!hidden.has(r.label));
+  if(!all.length)return '<p class="ow-muted">No dated activity to chart.</p>';
+  const points=series.flatMap(r=>r.values);
+  const step=Math.max(1,Math.ceil(Math.max(1,...points)/4)),top=step*4;
   const l=40,r=16,t=19,b=34,W=660,H=240;
   const x=i=>l+i*(W-l-r)/11,y=v=>t+(top-v)*(H-t-b)/top;
-  const path=points.map((v,i)=>(i?'L':'M')+x(i)+' '+y(v)).join(' ');
-  const area=path+' L'+x(11)+' '+y(0)+' L'+x(0)+' '+y(0)+' Z';
-  const axes=Array.from({length:5},(_,i)=>{const val=i*step;return '<line x1="'+l+'" y1="'+y(val)+'" x2="'+(W-r)+'" y2="'+y(val)+'" stroke="#e4dfe9" stroke-dasharray="3 4"/><text x="'+(l-8)+'" y="'+(y(val)+4)+'" text-anchor="end">'+val+'</text>';}).join('');
-  return '<div class="ow-chart-wrap"><svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+esc(filterName(filter)+': '+points.map((p,i)=>MONTHS[i]+' '+p).join(', '))+'"><defs><linearGradient id="ow-area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#8b6cd6" stop-opacity=".25"/><stop offset="100%" stop-color="#8b6cd6" stop-opacity=".025"/></linearGradient></defs>'+axes+'<path d="'+area+'" fill="url(#ow-area)"/><path d="'+path+'" fill="none" stroke="#7452be" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'+points.map((p,i)=>'<g><title>'+MONTHS[i]+': '+p+'</title><circle cx="'+x(i)+'" cy="'+y(p)+'" r="4.5" fill="#7452be" stroke="white" stroke-width="1.5"/><text x="'+x(i)+'" y="'+(H-12)+'" text-anchor="middle">'+MONTHS[i]+'</text></g>').join('')+'</svg></div>';
+  const axes=Array.from({length:5},(_,i)=>{const val=i*step;return '<line x1="'+l+'" y1="'+y(val)+'" x2="'+(W-r)+'" y2="'+y(val)+'" stroke="#dcdce0" stroke-dasharray="3 4"/><text x="'+(l-8)+'" y="'+(y(val)+4)+'" text-anchor="end">'+val+'</text>';}).join('');
+  const paths=series.map((row,i)=>'<g data-series="'+esc(row.label)+'"><title>'+esc(row.label)+'</title><path d="'+row.values.map((v,j)=>(j?'L':'M')+x(j)+' '+y(v)).join(' ')+'" fill="none" stroke="'+row.color+'" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"'+(i>=6?' stroke-dasharray="6 3"':'')+'/></g>').join('');
+  // Exact overlaps share a single target, so no series is made unclickable by another.
+  const spots=new Map();
+  for(const row of series)row.values.forEach((value,i)=>{
+    const id=i+'|'+value;
+    if(!spots.has(id))spots.set(id,{i,value,rows:[]});
+    spots.get(id).rows.push(row);
+  });
+  const markers=[...spots.values()].map(({i,value,rows})=>{
+    const categories=rows.map(row=>row.label);
+    const label=FULL_MONTHS[i]+': '+categories.join(', ')+' — '+value+' '+plural(value,'entry','entries')+(rows.length>1?' each':'')+'. Open titles';
+    const cx=x(i),cy=y(value),color=rows[0].color;
+    return '<g class="ow-chart-point" role="button" tabindex="0" data-ow-point="'+pointData(i+1,categories)+'" aria-label="'+esc(label)+'"><title>'+esc(label)+'</title><circle class="ow-point-hit" cx="'+cx+'" cy="'+cy+'" r="11" fill="transparent"/><circle class="ow-point-focus" cx="'+cx+'" cy="'+cy+'" r="'+(rows.length>1?6:5)+'" fill="white" stroke="'+color+'" stroke-width="1.5"/><circle cx="'+cx+'" cy="'+cy+'" r="3" fill="'+(rows.length>1?rows[1].color:color)+'" pointer-events="none"/></g>';
+  }).join('');
+  return '<div class="ow-chart-wrap"><svg viewBox="0 0 '+W+' '+H+'" role="group" aria-label="Interactive chart: monthly activity by content type">'+axes+paths+MONTHS.map((m,i)=>'<text x="'+x(i)+'" y="'+(H-12)+'" text-anchor="middle">'+m+'</text>').join('')+markers+'</svg></div>'+(!series.length?'<p class="ow-muted">Select a content type below to show its line.</p>':'')+'<div class="ow-chart-legend" aria-label="Toggle content types">'+all.map(row=>'<button type="button" data-ow-series="'+esc(row.label)+'" aria-pressed="'+!hidden.has(row.label)+'"><i style="background:'+row.color+'"></i>'+esc(row.label)+'</button>').join('')+'<button type="button" data-ow="show-all">Show all</button></div>';
 }
 function monthlyTable(w){
-  const rows=[{label:'All activity',all:true,count:w.totalLogs},...w.typeCounts];
-  return '<div class="ow-table-scroll"><table class="ow-table"><thead><tr><th scope="col">Type</th>'+MONTHS.map(m=>'<th scope="col">'+m+'</th>').join('')+'<th scope="col">Total</th></tr></thead><tbody>'+rows.map(row=>'<tr><th scope="row">'+esc(row.label)+'</th>'+w.monthly.map(m=>'<td>'+num(row.all?m.total:m.types[row.label])+'</td>').join('')+'<td><b>'+num(row.count)+'</b></td></tr>').join('')+'</tbody></table></div>';
+  const types=visibleWrappedTypes(w),categories=types.map(row=>row.label);
+  const rows=[{label:'All activity',all:true,count:types.reduce((sum,r)=>sum+r.count,0)},...types];
+  return '<div class="ow-table-scroll"><table class="ow-table"><thead><tr><th scope="col">Type</th>'+MONTHS.map(m=>'<th scope="col">'+m+'</th>').join('')+'<th scope="col">Total</th></tr></thead><tbody>'+rows.map(row=>'<tr><th scope="row">'+esc(row.label)+'</th>'+w.monthly.map(m=>{
+    const count=row.all?categories.reduce((sum,label)=>sum+(m.types[label]||0),0):m.types[row.label]||0;
+    return '<td><button type="button" class="ow-table-point" data-ow-point="'+pointData(m.index,row.all?categories:[row.label])+'" aria-label="'+esc(FULL_MONTHS[m.index-1]+' · '+row.label+': '+count+' entries')+'">'+num(count)+'</button></td>';
+  }).join('')+'<td><b>'+num(row.count)+'</b></td></tr>').join('')+'</tbody></table></div>';
 }
 function heatmap(w){
   const first=new Date(w.year+'-01-01T00:00:00Z'),end=new Date(w.year+'-12-31T00:00:00Z');
@@ -55,20 +76,25 @@ function heatmap(w){
   const width=Math.ceil(cells.length/7)*14;
   return '<div class="ow-heat-scroll"><div style="width:'+width+'px"><div class="ow-heat-months">'+monthLabels.map(m=>'<span style="left:'+m.week*14+'px">'+m.label+'</span>').join('')+'</div><div class="ow-heat-grid" role="img" aria-label="Activity calendar: '+w.counts.activeDays+' active days">'+cells.join('')+'</div></div></div><div class="ow-heat-legend"><span>Less</span>'+[0,1,2,3,4].map(i=>'<i class="ow-heat-cell ow-heat-'+i+'"></i>').join('')+'<span>More</span></div>';
 }
-export function installWrapped({getData,getSaved,save}) {
+export function installWrapped({getData,getSaved,save,clock=localToday,stickerMarkup=null}) {
   const buttons=[...document.querySelectorAll('[data-open-wrapped]')];
-  if(!buttons.length)return {close(){}};
+  if(!buttons.length)return {close(){},refreshAvailability(){}};
   const dialog=document.createElement('dialog');
   dialog.className='omni-wrapped';dialog.setAttribute('aria-label','Annual Wrapped');
   dialog.innerHTML='<header class="ow-top"><div class="ow-brand">omni <span>wrapped</span></div><button type="button" class="ow-close" data-ow="close" aria-label="Close Wrapped">×</button></header><div class="ow-body"></div>';
   document.body.append(dialog);
   const body=dialog.querySelector('.ow-body');
-  let selected=Number(localToday().slice(0,4)),tab='overview',filter='__all__',quizType='movie',model=null,previewLive=false,status='',busy=false;
+  let selected=Number(clock().slice(0,4)),tab='overview',hiddenSeries=new Set(),quizType='movie',model=null,status='',busy=false,detail=null,returnScroll=0,returnFocus=null,returnTableOpen=false;
+  function years(){return wrappedYears({...getData(),saved:getSaved(),today:clock()});}
+  function refreshAvailability(){
+    const available=years(),locked=!available.length;
+    buttons.forEach(b=>{b.disabled=locked;b.title=locked?'Wrapped unlocks December 18':'Open your annual recaps';const label=b.querySelector('.wrapped-button-label');if(label)label.textContent=locked?'Wrapped opens Dec 18':'Yearly Wrapped';});
+  }
   function savedYear(){return getSaved()?.[selected]||{};}
-  function archive(){const value=parse(savedYear().archive);return value?.version===1&&value.year===selected?value:null;}
+  function archive(){return readArchive(savedYear().archive,selected);}
   function makeModel(){
-    model=(!previewLive&&archive())||buildYearWrap({...getData(),year:selected});
-    if(filter!=='__all__'&&!filter.startsWith(':')&&!model.typeCounts.some(r=>r.label===filter)) filter='__all__';
+    const today=clock(),current=Number(today.slice(0,4));
+    model=(selected<current&&archive())||buildYearWrap({...getData(),year:selected,today:selected<current?selected+'-12-31':today});
   }
   function getQuiz(type){const q=parse(savedYear().quizzes?.[type]);return q?.version===1&&Array.isArray(q.pool)&&Array.isArray(q.choices)?q:null;}
   async function commit(patch){
@@ -77,41 +103,126 @@ export function installWrapped({getData,getSaved,save}) {
     finally{busy=false;render();}
   }
   function header(){
-    const years=[...new Set([...availableYears(getData().items,getData().history),...Object.keys(getSaved()||{}).map(Number).filter(Number.isInteger),selected])].sort((a,b)=>b-a);
-    const archived=archive();
-    return '<div class="ow-controls"><label class="ow-year-label">Year <select data-ow-select="year">'+years.map(y=>'<option '+(y===selected?'selected':'')+' value="'+y+'">'+y+(parse(getSaved()?.[y]?.archive)?' · saved':'')+'</option>').join('')+'</select></label><div class="ow-controls-right"><span class="ow-state">'+(archived&&!previewLive?'Saved snapshot':'Live from logs')+'</span><button type="button" class="ow-button ow-secondary" data-ow="export">Export JSON</button></div></div><div class="ow-tabs" role="tablist" aria-label="Wrapped sections">'+[['overview','Overview'],['monthly','Monthly'],['taste','Your taste'],['ranking','Top five']].map(([id,title])=>'<button role="tab" aria-selected="'+(tab===id)+'" type="button" data-ow-tab="'+id+'" class="'+(tab===id?'ow-active':'')+'">'+title+'</button>').join('')+'</div>';
+    const options=years();
+    const archived=selected<Number(clock().slice(0,4))&&archive();
+    return '<div class="ow-controls"><label class="ow-year-label">Year <select data-ow-select="year">'+options.map(y=>'<option '+(y===selected?'selected':'')+' value="'+y+'">'+y+(y<Number(clock().slice(0,4))&&readArchive(getSaved()?.[y]?.archive,y)?' · archived':'')+'</option>').join('')+'</select></label><div class="ow-controls-right"><span class="ow-state">'+(archived?'Archived year':'Live year-end recap')+'</span><button type="button" class="ow-button ow-secondary" data-ow="export">Export JSON</button></div></div><div class="ow-tabs" role="tablist" aria-label="Wrapped sections">'+[['overview','Overview'],['monthly','Monthly'],['taste','Your taste'],['ranking','Top five']].map(([id,title])=>'<button role="tab" aria-selected="'+(tab===id)+'" type="button" data-ow-tab="'+id+'" class="'+(tab===id?'ow-active':'')+'">'+title+'</button>').join('')+'</div>';
+  }
+  function favouriteBanners(){
+    return '<div class="ow-favourite-banners">'+Object.entries(QUIZ_TYPES).map(([type,label])=>{
+      const q=getQuiz(type),result=q?quizProgress(q):null;
+      const top=result?.done?result.top:[];
+      const count=model.titles.filter(t=>t.type===type).length;
+      const first=top[0],image=first?safeImage(first.image):'';
+      return '<article class="ow-favourite"><h4>'+label+'</h4>'+(first?
+        '<div class="ow-winner">'+(image?'<img loading="lazy" src="'+esc(image)+'" alt="">':'')+'<div><small>No. 1</small><strong>'+esc(first.title)+'</strong></div></div><div class="ow-favourite-runners">'+top.slice(1).map((c,i)=>'<p><b>'+(i+2)+'</b> '+esc(c.title)+'</p>').join('')+'</div>':
+        '<p class="ow-muted">'+(q?'Quiz in progress':count?num(count)+' titles to rank':'No dated titles')+'</p>')+(count||q?'<button type="button" class="ow-link" data-ow-rank="'+type+'">'+(first?'View ranking':q?'Continue quiz':'Start quiz')+' →</button>':'')+'</article>';
+    }).join('')+'</div>';
+  }
+  function cover(title,extra=''){
+    const image=safeImage(title?.image);
+    // The app's own diary stickers are supplied for titles without saved artwork.
+    const sticker=stickerMarkup&&title?.type?stickerMarkup(title.type,title):'';
+    return '<span class="ow-diary-cover '+extra+'" aria-hidden="true">'+(image?'<img loading="lazy" src="'+esc(image)+'" alt="">':sticker||'<span class="ow-letter">'+esc((title?.title||'?').slice(0,1).toUpperCase())+'</span>')+'</span>';
+  }
+  function detailData(title,filter){return esc(JSON.stringify({title,filter}));}
+  function dateLabel(date){return date?FULL_MONTHS[Number(date.slice(5,7))-1]+' '+Number(date.slice(8,10)):'';}
+  function entryLabel(r,t){
+    if(r.kind==='episode-watched')return r.season!=null&&r.episode!=null?'S'+r.season+' E'+r.episode:'Episode watched';
+    if(r.kind==='book-reading-day')return 'Reading day';
+    if(r.kind==='book-finished')return 'Finished';
+    if(r.kind==='movie-watched')return r.rewatch?'Rewatch':'Watched';
+    if(r.kind==='restaurant-visit')return 'Visit';
+    if(r.kind==='series-watched')return 'Show watched';
+    if(r.kind==='youtube-completed')return r.title!==t.title?r.title:'Video completed';
+    if(r.kind==='repeatable-log'&&r.title!==t.title)return r.title;
+    if(r.kind==='recipe-tried')return 'Recipe tried';
+    return 'Logged';
+  }
+  function journal(story){
+    return '<div class="ow-journal">'+story.map(h=>{
+      const groups=groupWrapEntries(model,h.filter);
+      let preview=groups.slice(0,h.kind==='repeat'?1:3);
+      if(h.kind==='bookends'){const first=groups.find(g=>g.entries.some(r=>r.date===h.start)),last=groups.find(g=>g.entries.some(r=>r.date===h.end));preview=[...new Set([first,last].filter(Boolean))];}
+      const dated=['month','day','bookends'].includes(h.kind);
+      const marker=dated?'<span class="ow-journal-marker ow-marker-date">'+(h.markerMonth?'<small>'+esc(h.markerMonth)+'</small>':'')+'<b>'+esc(h.marker)+'</b></span>':
+        '<span class="ow-journal-marker ow-marker-icon" aria-hidden="true">'+(h.kind==='streak'?'<svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-13 4h2m4 0h2m-8 3h2"/></svg>':stickerMarkup&&preview[0]?.title?.type?stickerMarkup(preview[0].title.type,preview[0].title):'<span class="ow-letter">'+esc((preview[0]?.title?.type||'L').slice(0,1).toUpperCase())+'</span>')+'</span>';
+      return '<button type="button" class="ow-journal-note" data-ow-detail="'+detailData(h.title,h.filter)+'">'+marker+'<span class="ow-journal-copy"><span class="ow-journal-label">'+esc(h.title)+'</span><strong>'+esc(h.feature)+'</strong><span class="ow-journal-detail">'+esc(h.detail)+'</span></span>'+(preview.length?'<span class="ow-journal-covers">'+preview.map(g=>cover(g.title)).join('')+'</span>':'')+'<span class="ow-journal-chevron" aria-hidden="true">›</span></button>';
+    }).join('')+'</div>';
   }
   function overview(){
-    const w=model,c=w.counts;
-    const peak=w.monthly.reduce((a,b)=>b.total>a.total?b:a);
-    const favorite=w.screenGenres[0]?.label;
-    const hero='<section class="ow-hero"><div><p class="ow-eyebrow">YOUR YEAR IN LOGS</p><h1>'+w.year+'<br><span>Wrapped.</span></h1><p>'+(!w.totalLogs?'No dated activity in this year yet.':num(w.totalLogs)+' activity '+plural(w.totalLogs,'entry','entries')+' · '+num(w.totalTitles)+' distinct titles / items')+'</p></div><div class="ow-hero-stat"><strong>'+num(c.activeDays)+'</strong><span>active days</span></div></section>';
-    const stats='<div class="ow-metrics">'+metric(num(c.movies),'Movies',num(c.moviePlays)+' watch logs')+metric(num(c.tv),'TV shows',num(c.episodes)+' episode logs')+metric(num(c.books),'Books logged',num(c.booksFinished)+' finished')+metric(num(c.restaurants),'Restaurants',num(c.visits)+' visits')+metric(num(c.uniqueEpisodes),'Distinct episodes',num(c.episodes)+' watch logs')+metric(num(c.readingDays),'Book activity days','Reading ranges and completions')+metric(num(c.rewatches),'Repeat watches / reads','Marked as repeats in Omni')+metric(c.runtimeKnown?'≈ '+(c.minutes/60).toFixed(1)+' h':'—','Watch time',c.runtimeKnown+' / '+c.runtimeTotal+' logs with runtime')+metric(c.pagesKnown?num(c.pages):'—','Pages in finished books',c.pagesKnown+' / '+c.bookFinishes+' finish logs with page count')+'</div>';
-    const highlights='<div class="ow-feature-grid">'+panel('At a glance','<div class="ow-highlight"><strong>'+esc(peak.total?peak.month:'—')+'</strong><span>Busiest month · '+num(peak.total)+' entries</span></div><div class="ow-highlight"><strong>'+esc(favorite||'—')+'</strong><span>Most logged screen genre</span></div><div class="ow-highlight"><strong>'+num(c.longestStreak)+' days</strong><span>Longest activity streak</span></div>')+panel('Every type you logged',w.typeCounts.length?'<div class="ow-type-list">'+w.typeCounts.map(t=>'<div><span>'+esc(t.label)+'</span><strong>'+num(t.count)+'</strong><small>'+num(t.unique)+' distinct</small></div>').join('')+'</div>':'<p class="ow-muted">Nothing logged yet.</p>')+'</div>';
-    return hero+stats+highlights+panel('Your most logged titles',w.titles.length?[...w.titles].sort((a,b)=>b.logs-a.logs||a.title.localeCompare(b.title)).slice(0,8).map(c=>'<div class="ow-frequent"><span>'+esc(c.title)+'</span><small>'+esc(c.category)+'</small><strong>'+num(c.logs)+'</strong></div>').join(''):'<p class="ow-muted">No titles yet.</p>','Counts include reading/activity range days; they are not necessarily separate sessions.')+panel('Your favourites','<div class="ow-mini-rankings">'+Object.entries(QUIZ_TYPES).map(([type,label])=>{
-      const q=getQuiz(type);const result=q?quizProgress(q):null;
-      return '<div><h4>'+label+'</h4>'+(result?.done&&result.top.length?result.top.map((c,i)=>'<p><b>'+(i+1)+'.</b> '+esc(c.title)+'</p>').join(''):'<p class="ow-muted">'+(q?'Quiz in progress':'Not ranked yet')+'</p>')+'<button type="button" class="ow-link" data-ow-rank="'+type+'">'+(result?.done?'View ranking':q?'Continue quiz':'Start quiz')+' →</button></div>';
-    }).join('')+'</div>');
+    const w=model,c=w.counts,story=yearStory(w);
+    const hero='<section class="ow-hero"><div><h1>'+w.year+' <span>Wrapped</span></h1><p>'+(!w.totalLogs?'No dated activity in this year yet.':num(w.totalLogs)+' activity '+plural(w.totalLogs,'entry','entries')+' · '+num(w.totalTitles)+' distinct titles / items')+'</p></div><div class="ow-hero-stat"><strong>'+num(c.activeDays)+'</strong><span>active days</span></div></section>';
+    const stats='<div class="ow-metrics">'+metric(num(c.movies),'Movies',num(c.moviePlays)+' watches')+metric(num(c.tv),'TV shows',num(c.episodes)+' episodes')+metric(num(c.booksFinished),'Books finished',num(c.books)+' logged')+metric(num(c.restaurants),'Restaurants',num(c.visits)+' visits')+'</div>';
+    const stories=story.length?panel('Year in review',journal(story)):'';
+    const counts=panel('Every type you logged',w.typeCounts.length?'<div class="ow-type-list">'+visibleWrappedTypes(w).map(t=>'<div><span>'+esc(t.label)+'</span><strong>'+num(t.count)+'</strong><small>'+num(t.unique)+' distinct</small></div>').join('')+'</div>':'<p class="ow-muted">Nothing logged yet.</p>');
+    return hero+stats+stories+panel('Your ranked favourites',favouriteBanners())+counts;
   }
   function monthly(){
-    const w=model;const peak=w.monthly.reduce((a,b)=>b.total>a.total?b:a);
-    return '<section class="ow-page-title"><h1>Your year, month by month</h1><p>Activity entries by their logged dates, January through December.</p></section>'+panel('Monthly activity','<div class="ow-chart-controls"><label>Show <select data-ow-select="filter"><option value="__all__">All activity</option>'+[...Object.entries(monthlyMetrics),...w.typeCounts.map(r=>[r.label,r.label+' activity']),...w.typeCounts.map(r=>[':unique:'+r.label,'Distinct '+r.label+' per month'])].map(([value,label])=>'<option value="'+esc(value)+'" '+(filter===value?'selected':'')+'>'+esc(label)+'</option>').join('')+'</select></label><span>'+num(w.monthly.reduce((n,m)=>n+(monthValue(m,filter)),0))+' across months</span></div>'+lineChart(w,filter)+'<div class="ow-month-labels">'+w.monthly.map(m=>'<div><small>'+m.month+'</small><b>'+num(monthValue(m,filter))+'</b></div>').join('')+'</div>','Future months and days with no logs are shown as zero. Reading/activity ranges contribute one entry per active date.')+
-    '<div class="ow-metrics ow-metrics-third">'+metric(peak.total?peak.month:'—','Peak month',num(peak.total)+' entries')+metric(num(w.counts.activeDays),'Active days')+metric(num(w.counts.longestStreak),'Longest streak','consecutive active days')+'</div>'+
-    panel('Activity calendar',heatmap(w),'Each square is one calendar date; darker squares indicate more logged activity.')+
-    panel('Monthly totals by type',monthlyTable(w)+'<button type="button" class="ow-button ow-secondary" data-ow="csv">Export activity CSV</button>')+
-    panel('Day of the week',barRows(w.weekdays,7));
+    return '<section class="ow-page-title"><h1>Month by month</h1></section>'+panel('Monthly activity',lineChart(model,hiddenSeries),'Select a point to see every title and entry behind it. Overlapping points open all matching types. Reading periods count as dated activity.')+'<details class="ow-provisional ow-monthly-counts"><summary>Monthly counts</summary>'+monthlyTable(model)+'</details>';
   }
   function taste(){
-    const w=model;
-    return '<section class="ow-page-title"><h1>What you gravitated toward</h1><p>Based on distinct titles and stored metadata, not inferred preferences or star ratings.</p></section>'+
-    '<div class="ow-feature-grid">'+panel('Screen genres',barRows(w.screenGenres,20),'Genre metadata available for '+w.genresKnown+' of '+(w.counts.movies+w.counts.tv)+' films and shows. Multi-genre titles count in each genre.')+
-    panel('Release decades',barRows(w.decades,20),'Release decade of distinct logged films, shows and books with a saved release year.')+
-    Object.entries(w.genreGroups).filter(([,g])=>g.total>0).map(([type,g])=>panel((labels[type]||type)+' genres',barRows(g.counts,15),g.known+' of '+g.total+' titles have saved genres.')).join('')+
-    panel('Restaurant categories',barRows(w.cuisines),'Uses saved Google Places primary category where available; generic “restaurant” is excluded.')+
-    panel('Original screen languages',barRows(w.languages),'Saved language codes, where available.')+
-    (w.authors.length?panel('Authors',barRows(w.authors)):'')+(w.artists.length?panel('Artists',barRows(w.artists)):'')+
-    (w.venues.length?panel('Event venues',barRows(w.venues)):'')+(w.people.length?panel('People in your logs',barRows(w.people),'Where names were recorded; range days can repeat people.'):'')+
-    panel('Recorded ratings',w.ratings.count?'<div class="ow-highlight"><strong>'+w.ratings.average.toFixed(2)+' / 5</strong><span>'+num(w.ratings.count)+' rated activity entries</span></div>'+barRows(w.ratings.distribution):'<p class="ow-muted">No rated entries with dates. Use the Top five quiz instead.</p>','Unrated entries are excluded. Some Omni log ratings inherit the item rating.')+'</div>';
+    const groups=tasteBreakdowns(model);
+    const cards=groups.map(group=>{
+      const max=group.rows[0].count;
+      return '<section class="ow-taste-group"><h3>'+esc(group.label)+'</h3><div class="ow-bars">'+group.rows.slice(0,5).map((row,i)=>'<button type="button" class="ow-bar-row ow-taste-row" data-ow-detail="'+detailData(group.label+' · '+row.label,{titleIds:row.titleIds,kinds:row.kinds})+'"><span>'+esc(row.label)+'</span><span class="ow-bar-track"><i style="width:'+Math.round(100*row.count/max)+'%"></i></span><strong>'+num(row.count)+'</strong></button>').join('')+'</div><p class="ow-muted ow-note">'+(group.countsEntries?'Counts of explicit logs. ':num(group.known)+' of '+num(group.total)+' titles with metadata. ')+esc(group.note)+'</p></section>';
+    }).join('');
+    return '<section class="ow-page-title"><h1>Your taste</h1></section>'+(groups.length?'<div class="ow-taste-grid">'+cards+'</div>':panel('Taste profile','<p class="ow-muted">No genre, release date, language, restaurant or music metadata in this year yet.</p>'))+panel('Your ranked favourites',favouriteBanners());
+  }
+  function detailView(){
+    const filter=detail.filter||{},all=groupWrapEntries(model,filter),entries=wrapEntries(model,filter);
+    const categories=Array.isArray(filter.categories)&&filter.categories.length>1?filter.categories:[null];
+    let heading=detail.title;
+    const month=Number(filter.month);
+    if(month>=1&&month<=12)heading=FULL_MONTHS[month-1]+' '+model.year+(filter.categories?.length===1?' · '+filter.categories[0]:'');
+    const groups=categories.map(category=>{
+      const rows=category?groupWrapEntries(model,{...filter,categories:[category]}):all;
+      const count=rows.reduce((sum,g)=>sum+g.entries.length,0);
+      return '<section class="ow-drill-group">'+(category?'<h3>'+esc(category)+' <small>'+num(count)+' '+plural(count,'entry','entries')+'</small></h3>':'')+(rows.length?rows.map(g=>{
+        const t=g.title,first=g.entries[0].date,last=g.entries.at(-1).date;
+        const dates=first===last?dateLabel(first):dateLabel(first)+' – '+dateLabel(last);
+        const list=g.entries.map(r=>'<li><span>'+esc(dateLabel(r.date))+'</span><span>'+esc(entryLabel(r,t))+'</span></li>').join('');
+        return '<details class="ow-drill-title"><summary>'+cover(t)+'<span class="ow-drill-copy"><strong>'+esc(t.title)+'</strong><small>'+esc([t.category||t.type,t.releaseYear,dates].filter(Boolean).join(' · '))+'</small></span><span class="ow-drill-count">'+num(g.entries.length)+' '+plural(g.entries.length,'entry','entries')+'</span><span class="ow-journal-chevron" aria-hidden="true">›</span></summary><ul class="ow-drill-entries">'+list+'</ul></details>';
+      }).join(''):'<p class="ow-muted ow-empty-drill">No dated entries.</p>')+'</section>';
+    }).join('');
+    return '<div class="ow-drill"><button type="button" class="ow-back" data-ow="back-detail"><span aria-hidden="true">‹</span> Back to '+(tab==='monthly'?'monthly chart':tab==='taste'?'your taste':'overview')+'</button><div class="ow-page-title" tabindex="-1" data-ow-drill-heading><h1>'+esc(heading)+'</h1><p>'+num(entries.length)+' '+plural(entries.length,'entry','entries')+' · '+num(all.length)+' distinct '+plural(all.length,'title')+'</p></div>'+groups+'</div>';
+  }
+  function openDetail(title,filter,target=null){
+    returnScroll=body.scrollTop;
+    returnTableOpen=!!body.querySelector?.('.ow-monthly-counts')?.open;
+    returnFocus=target?.dataset.owPoint?{key:'owPoint',value:target.dataset.owPoint}:target?.dataset.owDetail?{key:'owDetail',value:target.dataset.owDetail}:null;
+    detail={title,filter};
+    render();body.scrollTop=0;
+    body.querySelector?.('[data-ow-drill-heading]')?.focus?.();
+  }
+  function closeDetail(){
+    detail=null;render();
+    const table=body.querySelector?.('.ow-monthly-counts');
+    if(table&&returnTableOpen)table.open=true;
+    if(returnFocus&&body.querySelectorAll){
+      const anchor=[...body.querySelectorAll('[data-ow-detail],[data-ow-point]')].find(el=>el.dataset[returnFocus.key]===returnFocus.value);
+      anchor?.focus?.({preventScroll:true});
+    }
+    body.scrollTop=returnScroll;
+  }
+  function openPoint(target,event=null){
+    // SVG hit areas can overlap even for different values; choose the nearest
+    // visible centre rather than whichever marker happened to render last.
+    if(event&&target?.ownerSVGElement&&Number.isFinite(event.clientX)&&Number.isFinite(event.clientY)){
+      let nearest=target,best=Infinity;
+      for(const candidate of target.ownerSVGElement.querySelectorAll('[data-ow-point]')){
+        const bounds=candidate.querySelector('.ow-point-focus')?.getBoundingClientRect();
+        if(!bounds)continue;
+        const distance=Math.hypot(event.clientX-(bounds.left+bounds.width/2),event.clientY-(bounds.top+bounds.height/2));
+        if(distance<best){best=distance;nearest=candidate;}
+      }
+      target=nearest;
+    }
+    const point=parse(target?.dataset.owPoint);
+    if(!point||!Number.isInteger(point.month)||point.month<1||point.month>12||!Array.isArray(point.categories))return;
+    const valid=visibleWrappedTypes(model).map(t=>t.label);
+    const categories=point.categories.filter(c=>valid.includes(c));
+    if(!categories.length)return;
+    openDetail('Monthly activity',{month:point.month,categories},target);
   }
   function choiceCard(c,index){
     const image=safeImage(c.image);
@@ -130,26 +241,37 @@ export function installWrapped({getData,getSaved,save}) {
     '<p class="ow-muted ow-note">The quiz uses binary insertion into a five-title shortlist, so it scales to large libraries without comparing every possible pair. Consistent choices produce an ordered top five; subjective or inconsistent preferences can change the result.</p>';
   }
   function footer(){
-    const archived=archive();
-    return '<footer class="ow-footer"><div><strong>Keep this year</strong><p>'+(archived?'Snapshot saved as of '+esc(archived.asOf)+'. Your rankings are stored separately.':'Save an archive to preserve this view even if your logs change.')+'</p><div class="ow-actions">'+(archived&&!previewLive?'<button type="button" class="ow-button ow-secondary" data-ow="live">View current logs instead</button>':'<button type="button" class="ow-button" data-ow="archive">'+(archived?'Replace saved snapshot':'Save year snapshot')+'</button>')+(archived&&previewLive?'<button type="button" class="ow-button ow-secondary" data-ow="restore">Return to snapshot</button>':'')+'<button type="button" class="ow-button ow-secondary" data-ow="refresh">Refresh from logs</button></div></div><details><summary>How counts work</summary><p>Explicit date logs and dated library entries count; undated completions, future dates and unconfirmed scheduled events do not. Hidden dated logs are included. If a dated item and history record share a date, history takes priority. Multiple logged watches or visits remain separate; a show is one distinct title. Reading ranges and activity ranges count as dated calendar activity, not necessarily actual sessions. Finished books need a dated completion or completion matching a dated reading-range end. Undated history records across all years: '+num(model.counts.undatedHistory)+'. Runtime and page totals only use stored metadata and are estimates or lower bounds, not actual time spent or pages read. Snapshot saves the summary and compact dated rows, not notes or attachments.</p></details><p class="ow-status" role="status">'+esc(status)+'</p></footer>';
+    const past=selected<Number(clock().slice(0,4));
+    const message=past?(archive()?'Automatically preserved with your saved rankings.':'This past year will be archived automatically once your data is ready.'):'Your recap updates through December 31 and is archived automatically. If Omni is closed, it finalizes on your next visit. Quiz choices save as you go.';
+    return '<footer class="ow-footer"><div><strong>'+ (past?'Your year, preserved':'Automatic year-end archive')+'</strong><p>'+esc(message)+'</p></div><details><summary>How counts work</summary><p>Explicit date logs and dated library entries count; undated completions, future dates and unconfirmed scheduled events do not. Hidden dated logs are included. If a dated item and history record share a date, history takes priority. Multiple logged watches or visits remain separate; a show is one distinct title. Reading ranges and activity ranges count as dated calendar activity, not necessarily actual sessions. Finished books need a dated completion or completion matching a dated reading-range end. Undated history records across all years: '+num(model.counts.undatedHistory)+'. Runtime and page totals only use stored metadata and are estimates or lower bounds, not actual time spent or pages read. Snapshot saves the summary and compact dated rows, not notes or attachments.</p></details><p class="ow-status" role="status">'+esc(status)+'</p></footer>';
   }
   function render(){
     if(!model)return;
     const scroll=body.scrollTop;
-    body.innerHTML=header()+(tab==='monthly'?monthly():tab==='taste'?taste():tab==='ranking'?ranking():overview())+footer();
+    body.innerHTML=detail?detailView():header()+(tab==='monthly'?monthly():tab==='taste'?taste():tab==='ranking'?ranking():overview())+footer();
     body.scrollTop=scroll;
   }
-  function open(){selected=Number(localToday().slice(0,4));tab='overview';filter='__all__';previewLive=false;status='';makeModel();render();if(!dialog.open)dialog.showModal();body.scrollTop=0;}
+  function open(){const available=years();if(!available.length)return;selected=available[0];tab='overview';detail=null;hiddenSeries.clear();status='';makeModel();render();if(!dialog.open)dialog.showModal();body.scrollTop=0;}
   buttons.forEach(b=>b.addEventListener('click',open));
+  refreshAvailability();
   dialog.addEventListener('change',ev=>{
-    const kind=ev.target.dataset.owSelect;
-    if(kind==='year'){selected=Number(ev.target.value);previewLive=false;filter='__all__';status='';makeModel();render();body.scrollTop=0;}
-    if(kind==='filter'){filter=ev.target.value;render();}
+    if(ev.target.dataset.owSelect==='year'&&years().includes(Number(ev.target.value))){selected=Number(ev.target.value);detail=null;hiddenSeries.clear();status='';makeModel();render();body.scrollTop=0;}
+  });
+  dialog.addEventListener('cancel',ev=>{if(detail){ev.preventDefault();closeDetail();}});
+  dialog.addEventListener('keydown',ev=>{
+    const point=ev.target.closest?.('[data-ow-point]');
+    if(point&&point.tagName?.toLowerCase()!=='button'&&['Enter',' '].includes(ev.key)){ev.preventDefault();if(!busy)openPoint(point);}
   });
   dialog.addEventListener('click',async ev=>{
+    const point=ev.target.closest?.('[data-ow-point]');
+    if(point?.dataset.owPoint){if(!busy)openPoint(point,ev);return;}
     const btn=ev.target.closest('button');if(!btn)return;
     if(btn.dataset.ow==='close'){dialog.close();return;}
     if(busy)return;
+    if(btn.dataset.ow==='back-detail'){closeDetail();return;}
+    if(btn.dataset.owDetail){const info=parse(btn.dataset.owDetail);if(info?.filter)openDetail(info.title,info.filter,btn);return;}
+    if(btn.dataset.owSeries){const label=btn.dataset.owSeries;if(hiddenSeries.has(label))hiddenSeries.delete(label);else hiddenSeries.add(label);render();return;}
+    if(btn.dataset.ow==='show-all'){hiddenSeries.clear();render();return;}
     if(btn.dataset.owTab){tab=btn.dataset.owTab;render();body.scrollTop=0;return;}
     if(btn.dataset.owRank){quizType=btn.dataset.owRank;tab='ranking';render();body.scrollTop=0;return;}
     const action=btn.dataset.ow;
@@ -163,9 +285,6 @@ export function installWrapped({getData,getSaved,save}) {
       await commit({quizType,quiz:JSON.stringify(createQuiz(model.titles.filter(c=>c.type===quizType)))});return;
     }
     if(action==='undo'){const q=getQuiz(quizType);if(q?.choices.length){q.choices.pop();await commit({quizType,quiz:JSON.stringify(q)});}return;}
-    if(action==='archive'){if(archive()&&!confirm('Replace this year’s archived statistics? Saved ranking choices will be kept.'))return;if(await commit({archive:JSON.stringify(model)})){previewLive=false;makeModel();render();}return;}
-    if(action==='live'||action==='refresh'){previewLive=true;makeModel();status='Showing current logs.';render();return;}
-    if(action==='restore'){previewLive=false;makeModel();status='';render();return;}
     if(action==='export'){download('omni-wrapped-'+selected+'.json',JSON.stringify({version:1,year:selected,wrap:model,archive:archive(),quizzes:Object.fromEntries(Object.entries(savedYear().quizzes||{}).map(([t,q])=>[t,parse(q)]))},null,2));return;}
     if(action==='csv'){
       // Quote all values and prevent spreadsheet formula execution.
@@ -174,5 +293,5 @@ export function installWrapped({getData,getSaved,save}) {
       download('omni-wrapped-'+selected+'-activity.csv',data.map(r=>r.map(cell).join(',')).join('\r\n'),'text/csv;charset=utf-8');return;
     }
   });
-  return {close(){if(dialog.open)dialog.close();}};
+  return {close(){if(dialog.open)dialog.close();},refreshAvailability};
 }

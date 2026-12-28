@@ -1,9 +1,23 @@
+import {validPastDate,repeatIdentityKey,repeatTargets,repeatVerb,makeRepeatRecord,matchesRepeatTarget,recipeMatches,removeExactLog,restoreExactLog,selectedTVEpisodeTargets} from './repeat-logging.js';
+import { dailyDayKey, dailyIdentity, dailyVoteScore, dailyVote, chooseDaily, allowedItem, allowedLog } from './daily-picks.js';
 import { installWrapped } from './wrapped-ui.js';
+import { annualArchivePlan } from './wrapped-core.js';
 import { mergeCloudState, recoverCloudState } from './cloud-merge.js';
 import { disableReleasePush } from './release-push.js';
 import { TrackerAPI } from './api.js?v=omni-clean-108';
 import { API_CONFIG } from './config.js?v=omni-clean-108';
 import { supabase, hasSupabaseConfig } from './supabase.js?v=omni-clean-108';
+
+// The functional update uses the original multi-page HTML. A mismatch must not
+// initiate storage or auth operations with another version's DOM.
+if (!document.getElementById('authForm') || !document.getElementById('itemModal')) {
+  throw new Error('Omni HTML/JavaScript version mismatch. Open the original-style package as a complete folder and bypass the old service worker.');
+}
+
+let repeatHistoryRef=null,repeatHistoryLength=-1,repeatHistoryIndex=new Map();
+let consumptionContext=null, consumptionUndo=null, consumptionToastTimer=null, consumptionSaving=false;
+const repeatIcon='<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3"/></svg>';
+let recipeReuseDraft=null;
 
 let notifiedQueueSnapshot;
 const ITEMS_KEY = 'zoharTracker.items.v4';
@@ -118,7 +132,7 @@ const DEFAULT_DISCOVER_PREFS = {
   eventAutoLikedArtistCalendar: true,
   upcomingHorizonDays: 30
 };
-const DISCOVER_CONTENT_TYPES = ['tv', 'movie', 'book', 'game', 'artist', 'concert', 'restaurant', 'event'];
+const DISCOVER_CONTENT_TYPES = ['tv', 'movie', 'book', 'artist', 'concert', 'restaurant'];
 const DISCOVER_CONTENT_TYPE_LABELS = {
   tv: 'TV', movie: 'Movies', book: 'Books', game: 'Games', artist: 'Music',
   concert: 'Concerts', restaurant: 'Restaurants', event: 'Live Events'
@@ -194,7 +208,7 @@ const state = {
   typeUsage: loadJSON(TYPE_USAGE_KEY, {}),
   photoUploadLog: loadJSON(PHOTO_UPLOAD_LOG_KEY, []),
   history: loadJSON(HISTORY_KEY, []),
-  discoverPrefs: loadJSON(DISCOVER_PREFS_KEY, DEFAULT_DISCOVER_PREFS),
+  discoverPrefs: (()=>{ let prefs=loadJSON(DISCOVER_PREFS_KEY,DEFAULT_DISCOVER_PREFS); if(typeof prefs==='string'){try{prefs=JSON.parse(prefs)}catch{prefs={}}} return {...DEFAULT_DISCOVER_PREFS,...(prefs&&typeof prefs==='object'?prefs:{})}; })(),
   stickerPrefs: loadJSON(STICKER_PREFS_KEY, {}),
   streakPrefs: loadJSON(STREAK_PREFS_KEY, {}),
   libraryPrefs: loadJSON(LIBRARY_PREFS_KEY, DEFAULT_LIBRARY_PREFS),
@@ -737,6 +751,7 @@ async function startForUser(user) {
     return;
   }
   currentUser = user;
+  archiveReadyForUser = false;
   document.getElementById('syncRecoveryBackup')?.remove();
   if (els.userEmail) els.userEmail.textContent = user.email || '';
   setAuthMessage('Loading your profile…', false);
@@ -749,14 +764,15 @@ async function startForUser(user) {
       lastCloudSnapshot = cachedProfile.baseState || (localStorage.getItem(`omni.pendingSync:${user.id}`) ? null : structuredClone(cachedProfile.state));
     } else {
       await hydrateCloudProfile(user.id);
+      archiveReadyForUser = true;
       await saveLargeState(`profile:${user.id}`, { state: buildCloudState(), updatedAt: lastCloudUpdatedAt });
     }
     unlockApp();
     startAppOnce();
     loadLargeState(`sync-recovery:${user.id}`).then(backup => { if (backup && currentUser?.id === user.id) showSyncRecoveryBackup(backup); }).catch(console.warn);
     scheduleLetterboxdAutoSync();
-    initializeSocialForUser().catch(error => console.warn('[Social] background initialization failed:', error));
-    maybeShowOnboarding(user);
+    // Social publishing and follower discovery retired; account data is unchanged.
+    // Skip retired social onboarding; direct category picker is available immediately.
     setSyncStatus(cachedProfile ? 'Checking for updates…' : 'Synced');
     if (localStorage.getItem(`omni.pendingSync:${user.id}`)) scheduleCloudSync();
     else if (cachedProfile) refreshCloudProfile();
@@ -1421,17 +1437,8 @@ function mergeLibraryItemRecords(primary, duplicate) {
 }
 
 function historyRepeatIdentity(record) {
-  if (!record?.sourceItemId) return '';
-  const source = findItem(record.sourceItemId);
-  const sourceType = source ? getSourceType(source) : String(record.sourceType || record.type || '');
-  if (record.kind === 'episode-watched') {
-    return `${record.sourceItemId}:episode:${Number(record.seasonNumber || 0)}:${Number(record.episodeNumber || 0)}`;
-  }
-  if (record.kind === 'series-watched') return `${record.sourceItemId}:series`;
-  if (record.kind === 'movie-watched') return `${record.sourceItemId}:movie`;
-  if (record.kind === 'book-finished') return `${record.sourceItemId}:book`;
-  if (record.kind === 'item-completed' && sourceType === 'youtube') return `${record.sourceItemId}:youtube`;
-  return '';
+  const item=record?.sourceItemId?findItem(record.sourceItemId):null;
+  return repeatIdentityKey(record,item?getSourceType(item):String(record?.sourceType||record?.type||''));
 }
 
 function repeatConsumptionLabel(record) {
@@ -1450,9 +1457,10 @@ function annotateRepeatedHistoryRecords() {
     if (!key) continue;
     const count = (groups.get(key) || 0) + 1;
     groups.set(key, count);
-    const shouldRepeat = count > 1;
+    const shouldRepeat = entry.explicitRepeat===true || (entry.imported===true&&entry.rewatch===true) || count > 1;
     if (Boolean(entry.rewatch) !== shouldRepeat) { entry.rewatch = shouldRepeat; changed = true; }
     if (Number(entry.repeatIndex || 0) !== count) { entry.repeatIndex = count; changed = true; }
+    if (!shouldRepeat && /^(Rewatch|Reread) · /.test(String(entry.subtitle||''))) { entry.subtitle=entry.subtitle.replace(/^(Rewatch|Reread) · /,''); changed=true; }
     if (shouldRepeat) {
       const label = repeatConsumptionLabel(entry);
       const subtitle = String(entry.subtitle || '');
@@ -1504,6 +1512,55 @@ function migrateDuplicateLibraryItems() {
   if (historyChanged) saveHistory();
 }
 
+let wrappedController, annualArchiveTimer, archiveReadyForUser = false;
+let wrappedWriteQueue = Promise.resolve();
+function wrappedData() {
+  return {items:state.items.filter(allowedItem), history:state.history.filter(h=>allowedLog(h,findItem(h.sourceItemId)))};
+}
+function persistWrappedPatch(year,patch) {
+  return queueWrappedWrite(previous=>{
+    const prior=previous[year]||{}, next={...prior};
+    if(patch.archive!==undefined)next.archive=patch.archive;
+    if(patch.quizType)next.quizzes={...(prior.quizzes||{}),[patch.quizType]:patch.quiz};
+    return {...previous,[year]:next};
+  });
+}
+function queueWrappedWrite(transform) {
+  const userId=currentUser?.id;
+  const work=wrappedWriteQueue.catch(()=>{}).then(async()=>{
+    if(currentUser?.id!==userId) return;
+    const previous=state.wrapped||{}, next=transform(previous);
+    if(next===previous)return;
+    state.wrapped=next;
+    try {
+      if(localOnlyMode||!currentUser) await saveLargeState('wrapped:local',next);
+      else {
+        const backupWrite=saveLargeState(`wrapped:${userId}`,next).catch(error=>console.warn('Could not back up Wrapped:',error));
+        scheduleCloudSync();
+        await Promise.all([profileCacheWrite,backupWrite]);
+      }
+    } catch(error) {
+      if(state.wrapped===next)state.wrapped=previous;
+      throw error;
+    }
+  });
+  wrappedWriteQueue=work;
+  return work;
+}
+function scheduleAnnualArchive() {
+  if(!document.body.dataset.appReady || (!localOnlyMode && (!currentUser || !archiveReadyForUser)))return;
+  clearTimeout(annualArchiveTimer);
+  annualArchiveTimer=setTimeout(()=>{
+    queueWrappedWrite(previous=>{
+      const changes=annualArchivePlan({...wrappedData(),saved:previous});
+      if(!changes.length)return previous;
+      const next={...previous};
+      for(const {year,archive} of changes) next[year]={...next[year],archive};
+      return next;
+    }).then(()=>wrappedController?.refreshAvailability()).catch(error=>console.warn('Automatic Wrapped archive could not save:',error));
+  },300);
+}
+
 function init() {
   migrateSavedMusicClassification();
   migrateSavedFoodClassification();
@@ -1519,36 +1576,19 @@ function init() {
   state.calendarWeekStart = startOfWeek(now);
 
   bindEvents();
-  installWrapped({
-    getData: () => ({ items: state.items, history: state.history }),
-    getSaved: () => state.wrapped,
-    save: async (year, patch) => {
-      const previous = state.wrapped;
-      const prior = previous[year] || {};
-      const next = { ...prior };
-      if (patch.archive !== undefined) next.archive = patch.archive;
-      if (patch.quizType) next.quizzes = { ...(prior.quizzes || {}), [patch.quizType]: patch.quiz };
-      state.wrapped = { ...previous, [year]: next };
-      try {
-        if (localOnlyMode || !currentUser) await saveLargeState('wrapped:local', state.wrapped);
-        else {
-          const backupWrite = saveLargeState(`wrapped:${currentUser.id}`, state.wrapped).catch(error => console.warn('Could not back up Wrapped:', error));
-          scheduleCloudSync();
-          await Promise.all([profileCacheWrite, backupWrite]);
-        }
-      } catch (error) {
-        state.wrapped = previous;
-        throw error;
-      }
-    }
-  });
+  wrappedController = installWrapped({getData: wrappedData, getSaved: () => state.wrapped, save: persistWrappedPatch, stickerMarkup: calendarStickerMarkup});
+  window.addEventListener('focus', scheduleAnnualArchive);
+  document.addEventListener('visibilitychange', () => {if(document.visibilityState==='visible') scheduleAnnualArchive();});
+  setInterval(scheduleAnnualArchive,60000);
   document.addEventListener('omni:add-content', () => {
     if (!document.body.classList.contains('auth-locked')) openItemModal('', document.body.dataset.appView === 'upnext' ? 'upnext' : 'library');
   });
   notifiedQueueSnapshot = new Set(state.items.filter(item => getQueueStatus(item) === 'upnext').map(item => item.id));
   document.body.dataset.appReady = 'true';
+
   document.dispatchEvent(new CustomEvent('omni:release-watchlist', {detail:state.items}));
-  initSocialPage();
+  if ((document.body.dataset.appView === 'personal-upcoming' || new URLSearchParams(location.search).get('view') === 'upcoming') && els.upNextList) state.queueView = 'calendar';
+  $('#dailyCategory')?.addEventListener('change', () => renderDailyPicks());
   renderAll();
 }
 
@@ -1740,6 +1780,7 @@ function bindEvents() {
   els.tvMarkAllWatched?.addEventListener('click', toggleAllTVDraftEpisodes);
   els.tvClearWatched?.addEventListener('click', () => { state.tvDraftBulkBaseline = null; setAllTVDraftEpisodes(false); });
   els.itemForm?.addEventListener('submit', saveItemFromForm);
+  els.manualTitle?.addEventListener('input',syncRecipeReuse);
   els.itemPeopleSuggestions?.addEventListener('click', handleItemPeopleSuggestionClick);
   els.itemPeople?.addEventListener('input', () => {
     renderItemPeopleSuggestions();
@@ -1786,7 +1827,7 @@ function bindEvents() {
     renderTracker();
   });
   mobileCalendarQuery.addEventListener?.('change', () => {
-    if (els.trackerGrid && !(window.Capacitor?.isNativePlatform?.() && document.body.dataset.appView === 'upnext')) renderTracker();
+    if (els.trackerGrid && document.body.dataset.appView !== 'personal-upcoming') renderTracker();
     if (els.upNextList && state.queueView === 'tbr') renderUpNext();
   });
   els.typeFilterOptions?.addEventListener('change', handleLibraryTypeFilterChange);
@@ -1834,14 +1875,14 @@ function bindEvents() {
     }
     state.discoverPrefs = { ...DEFAULT_DISCOVER_PREFS, ...state.discoverPrefs, contentTypes: selected };
     delete state.discoverPrefs.contentType;
-    safeLocalSet(DISCOVER_PREFS_KEY, JSON.stringify(state.discoverPrefs));
+    safeLocalSet(DISCOVER_PREFS_KEY, state.discoverPrefs);
     scheduleCloudSync();
     syncDiscoverTypeFilterUI();
     await refreshDiscoverForFilters();
   });
   els.discoverGenreFilter?.addEventListener('change', async () => {
     state.discoverPrefs = { ...DEFAULT_DISCOVER_PREFS, ...state.discoverPrefs, genre: els.discoverGenreFilter.value || 'all' };
-    safeLocalSet(DISCOVER_PREFS_KEY, JSON.stringify(state.discoverPrefs));
+    safeLocalSet(DISCOVER_PREFS_KEY, state.discoverPrefs);
     scheduleCloudSync();
     await refreshDiscoverForFilters();
   });
@@ -1851,7 +1892,7 @@ function bindEvents() {
       ...state.discoverPrefs,
       upcomingHorizonDays: Number(els.discoverUpcomingWindow.value || 30)
     };
-    safeLocalSet(DISCOVER_PREFS_KEY, JSON.stringify(state.discoverPrefs));
+    safeLocalSet(DISCOVER_PREFS_KEY, state.discoverPrefs);
     scheduleCloudSync();
     if (state.discoverMode === 'new') {
       resetDiscoverFeed(false);
@@ -2099,7 +2140,7 @@ function bindEvents() {
             ...state.discoverPrefs,
             eventCalendarFollowTerms: exists ? current.filter(value => normalizeArtistName(value) !== normalized) : [...current, term]
           };
-          safeLocalSet(DISCOVER_PREFS_KEY, JSON.stringify(state.discoverPrefs));
+          safeLocalSet(DISCOVER_PREFS_KEY, state.discoverPrefs);
           scheduleCloudSync();
           if (els.detailModal?.open && state.openDiscoverKey === key) await openDiscoverDetail(key);
         }
@@ -2427,7 +2468,7 @@ function renderAlbums() {
   if (!els.albumsGrid) return;
   state.albums = (Array.isArray(state.albums) ? state.albums : []).map(album => ({ ...album, itemIds: [...new Set((album.itemIds || []).filter(id => findItem(id)))] }));
   els.albumsGrid.innerHTML = state.albums.map(album => {
-    const items = (album.itemIds || []).map(findItem).filter(Boolean);
+    const items = (album.itemIds || []).map(findItem).filter(allowedItem);
     const previews = items.slice(0,4).map(albumItemPreviewMarkup).join('');
     return `<button class="album-card" type="button" data-album-open="${escapeAttr(album.id)}"><span class="album-cover-grid">${previews || '<span class="album-preview-text">+</span>'}</span><span class="album-card-copy"><strong>${escapeHtml(album.title || 'Collection')}</strong><small>${items.length} ${items.length === 1 ? 'item' : 'items'}</small></span></button>`;
   }).join('');
@@ -2440,7 +2481,7 @@ let albumEditorSort = 'recent';
 
 function albumAvailableTypeGroups() {
   const groups = new Map();
-  for (const item of state.items) {
+  for (const item of state.items.filter(allowedItem)) {
     const key = libraryTypeGroupKey(item);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(item);
@@ -2700,7 +2741,7 @@ function openAlbumDetail(id) {
   const album = state.albums.find(entry => entry.id === id);
   if (!album) return;
   const modal = ensureAlbumDetailModal();
-  const items = (album.itemIds || []).map(findItem).filter(Boolean);
+  const items = (album.itemIds || []).map(findItem).filter(allowedItem);
   const allSongs = items.length > 0 && items.every(item => getSourceType(item) === 'song');
   $('#albumDetailBody').innerHTML = `<div class="modal-heading"><h2>${escapeHtml(album.title)}</h2>${album.description ? `<p>${escapeHtml(album.description)}</p>` : ''}</div><div class="album-detail-actions"><button class="secondary-button" type="button" data-album-edit="${escapeAttr(album.id)}">Edit</button></div><div class="album-detail-items">${items.map(item => `<article class="album-detail-item"><button type="button" data-album-open-item="${escapeAttr(item.id)}">${item.image ? `<img src="${escapeAttr(item.image)}" alt=""/>` : '<span class="album-choice-placeholder"></span>'}<span><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(getItemTypeLabel(item))}</small></span></button>${getSourceType(item) === 'song' ? `<a href="${escapeAttr(appleMusicSearchUrl(item))}" target="_blank" rel="noopener">Apple Music ↗</a>` : ''}</article>`).join('') || '<p class="empty-state">Empty collection.</p>'}</div>${allSongs ? '<p class="album-apple-note">This song collection can become one Apple Music playlist after Apple Music is connected. Until then, songs open individually.</p>' : ''}`;
   showDialogAtTop(modal);
@@ -3047,7 +3088,7 @@ function handleStatsBreakdownClick(event) {
   const typeButton = event.target.closest('[data-stats-type-key]');
   if (typeButton) {
     const key = typeButton.dataset.statsTypeKey || '';
-    const items = state.items.filter(item => libraryTypeGroupKey(item) === key);
+    const items = state.items.filter(item => allowedItem(item) && libraryTypeGroupKey(item) === key);
     openStatsCatalogue(typeButton.dataset.statsLabel || libraryTypeGroupLabel(items,key), items);
     return;
   }
@@ -3196,24 +3237,25 @@ function openStatsRecentHistory(days = 30) {
 
 async function renderStats() {
   if (!els.statsSummary) return;
-  const recent30 = recentTrackedEntries(30);
+  const statsItems=state.items.filter(allowedItem);
+  const recent30 = recentTrackedEntries(30).filter(entry=>allowedLog(entry,findItem(entry.sourceItemId)));
   const logged30 = recent30.length;
-  const rated = state.items.filter(item => Number(item.rating || 0) > 0);
+  const rated = statsItems.filter(item => Number(item.rating || 0) > 0);
   const avg = rated.length ? rated.reduce((sum,item) => sum + Number(item.rating || 0),0) / rated.length : 0;
-  const repeats = state.history.filter(entry => entry.rewatch).length;
+  const repeats = state.history.filter(entry => entry.rewatch && allowedLog(entry,findItem(entry.sourceItemId))).length;
   const genres = watchedGenreCounts();
   const storedMinutes = estimatedWatchMinutesStored();
   const requestToken = `${state.items.length}:${state.history.length}:${Date.now()}`;
   els.statsSummary.dataset.renderToken = requestToken;
   els.statsSummary.innerHTML = `
-    <button class="stat-card stat-card-action" type="button" data-stats-category="library"><strong>${escapeHtml(String(state.items.length))}</strong><span>Library</span></button>
+    <button class="stat-card stat-card-action" type="button" data-stats-category="library"><strong>${escapeHtml(String(statsItems.length))}</strong><span>Library</span></button>
     <button class="stat-card stat-card-action" type="button" data-stats-recent="30" aria-label="Open activity from the last 30 days"><strong>${escapeHtml(String(logged30))}</strong><span>Last 30 days</span></button>
     <button class="stat-card stat-card-action" type="button" data-stats-category="rated"><strong>${escapeHtml(avg ? avg.toFixed(1) : '—')}</strong><span>Average rating</span></button>
     <button class="stat-card stat-card-action" type="button" data-stats-category="repeats"><strong>${escapeHtml(String(repeats))}</strong><span>Rewatches / rereads</span></button>
     <button class="stat-card stat-card-action" type="button" data-stats-category="hours"><strong>${escapeHtml(formatWatchHours(storedMinutes))}</strong><span>Watch hours</span></button>`;
   if (els.statsTypes) {
     const groups = new Map();
-    state.items.forEach(item => {
+    statsItems.forEach(item => {
       const key = libraryTypeGroupKey(item);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(item);
@@ -3350,12 +3392,14 @@ async function openLibraryMap(groupKey = '', groupLabel = '', subcategory = '') 
 
 function renderAll() {
   reconcileLocalProgressQueues();
+  scheduleAnnualArchive();
+  wrappedController?.refreshAvailability();
   if (els.upNextList && !(window.Capacitor?.isNativePlatform?.() && document.body.dataset.appView === 'calendar')) renderUpNext();
-  if (els.trackerGrid && !(window.Capacitor?.isNativePlatform?.() && document.body.dataset.appView === 'upnext')) renderTracker();
-  if (els.trackStreakSummary && !(window.Capacitor?.isNativePlatform?.() && document.body.dataset.appView === 'upnext')) renderTrackStreakSummary();
+  if (els.trackerGrid && document.body.dataset.appView !== 'personal-upcoming') renderTracker();
+  if (els.trackStreakSummary && document.body.dataset.appView !== 'personal-upcoming') renderTrackStreakSummary();
   if (els.libraryGroups) renderLibrary();
   if (els.albumsGrid) renderAlbums();
-  if (els.statsSummary) renderStats();
+  if (els.statsSummary && !els.statsSummary.closest('[hidden]')) renderStats();
   if (els.discoverStatus) renderDiscover();
 }
 
@@ -3383,7 +3427,7 @@ function refreshQueueTypeFilter(items = []) {
 
 async function renderUpNext(options = {}) {
   const skipReconcile = Boolean(options.skipReconcile);
-  const view = ['tbr', 'calendar'].includes(state.queueView) ? state.queueView : 'upnext';
+  const view = document.body.dataset.appView === 'personal-upcoming' ? 'calendar' : ['tbr', 'calendar'].includes(state.queueView) ? state.queueView : 'upnext';
 
   // Every queue tab owns a different layout. Always clear the previous tab's
   // layout classes before rendering so TBR's poster grid cannot leak into the
@@ -3396,7 +3440,7 @@ async function renderUpNext(options = {}) {
   }
   const today = todayString();
   const availableItems = state.items.filter(item => {
-    if (getQueueStatus(item) !== view) return false;
+    if (!allowedItem(item) || getQueueStatus(item) !== view) return false;
     if (view === 'upnext' && item.reminder) {
       const dueDate = getNextReminderDueDate(item);
       return !dueDate || dueDate <= today;
@@ -3830,11 +3874,11 @@ async function buildQueueCalendarEntries() {
   const horizon = addDaysToDateString(today, 120);
   const entries = [];
   const add = (item, date, title, meta, image = '', kind = '') => {
-    if (!item || !date || date < today) return;
+    if (!item || !allowedItem(item) || !date || date < today) return;
     entries.push({ item, date, title: title || item.title, meta: meta || '', image: image || item.image || '', kind });
   };
 
-  for (const item of state.items) {
+  for (const item of state.items.filter(allowedItem)) {
     const sourceType = getSourceType(item);
     if (sourceType === 'reminder') {
       let due = getNextReminderDueDate(item);
@@ -4197,6 +4241,8 @@ async function handleUpNextClick(event) {
   }
 
   if (button.dataset.action === 'complete') {
+    const repeatType=getSourceType(item);
+    if((repeatType==='movie'||(repeatType==='youtube'&&!isYouTubePlaylistItem(item)))&&repeatTargets(item,repeatHistoryForItem(item.id),repeatType).some(t=>t.prior)){openConsumptionManager(item);return;}
 
     if (getSourceType(item) === 'book') {
       openBookProgress(item);
@@ -4514,7 +4560,7 @@ function removeTVEpisodeHistory(item, seasonNumber, episodeNumber) {
   // Manually clearing any episode breaks the bulk-series completion state. Remaining
   // watched episodes become ordinary selections so a later bulk undo cannot erase them.
   state.history = state.history.filter(entry => !(
-    entry.kind === 'series-watched' && entry.sourceItemId === item.id
+    entry.kind === 'series-watched' && entry.sourceItemId === item.id && !entry.rewatch && !entry.repeatLogged && !entry.explicitRepeat
   ));
   if (oldBulkToken) {
     for (const entry of state.history) {
@@ -4707,7 +4753,7 @@ function tvStatusBadgeMarkup(item, details = null) {
 
 function tvDetailControls(item) {
   const wholeComplete = hasSeriesBulkCompletion(item);
-  const completeButton = `<button class="secondary-button${wholeComplete ? ' is-complete' : ''}" type="button" data-tv-mark-series-complete="${escapeAttr(item.id)}">${wholeComplete ? '↶ Undo complete' : 'Mark complete'}</button>`;
+  const completeButton = `<button class="secondary-button${wholeComplete ? ' is-complete' : ''}" type="button" data-tv-mark-series-complete="${escapeAttr(item.id)}">${wholeComplete ? 'Undo series complete' : 'Mark complete'}</button>`;
   return libraryDetailActions(item, { trailing: completeButton, className: 'tv-watch-actions' });
 }
 
@@ -4739,11 +4785,12 @@ async function markWholeTVSeriesComplete(item, options = {}) {
     entry.kind === 'series-watched' && entry.sourceItemId === item.id && entry.bulkCompletionToken
   )?.bulkCompletionToken || '';
 
+  if(activeToken&&!options.undoOriginal&&!confirm('Undo the original series completion? Individually logged rewatches will be kept.'))return false;
   if (activeToken) {
     onProgress?.({ phase: 'undo', completed: 0, total: 1 });
     state.history = state.history.filter(entry => !(
       entry.sourceItemId === item.id &&
-      ((entry.kind === 'episode-watched' && entry.bulkCompletionToken === activeToken) || entry.kind === 'series-watched')
+      ((entry.kind === 'episode-watched' && entry.bulkCompletionToken === activeToken) || (entry.kind === 'series-watched' && entry.bulkCompletionToken === activeToken)) && !entry.rewatch && !entry.repeatLogged && !entry.explicitRepeat
     ));
     item.seriesCompletionToken = '';
     item.completedAt = '';
@@ -4790,7 +4837,7 @@ async function markWholeTVSeriesComplete(item, options = {}) {
   item.completedAt = item.completedAt || todayString();
   setItemQueueStatus(item, 'library');
   item.updatedAt = new Date().toISOString();
-  state.history = state.history.filter(entry => !(entry.kind === 'series-watched' && entry.sourceItemId === item.id));
+  state.history = state.history.filter(entry => !(entry.kind === 'series-watched' && entry.sourceItemId === item.id && !entry.rewatch && !entry.repeatLogged && !entry.explicitRepeat));
   addHistoryRecord({
     sourceItemId: item.id, type: item.type, typeLabel: getItemTypeLabel(item), date: '', showOnCalendar: false,
     kind: 'series-watched', title: item.title, subtitle: item.subtitle || '', notes: item.notes || '', rating: Number(item.rating || 0),
@@ -4813,6 +4860,7 @@ async function markWholeBookComplete(item, options = {}) {
   if (!item || getSourceType(item) !== 'book') return;
   const createReadingPeriod = options.createReadingPeriod !== false;
 
+  if (item.completedAt && !options.undoOriginal) { openConsumptionManager(item,'book-finished'); return; }
   if (item.completedAt) {
     const snapshot = item.bookCompletionSnapshot || null;
     if (snapshot) {
@@ -4872,10 +4920,11 @@ async function markWholeBookComplete(item, options = {}) {
   if (els.detailModal?.open && state.openDetailId === item.id) await renderBookDetails(item);
 }
 
-async function toggleSpecificTVEpisode(item, seasonNumber, episodeNumber) {
+async function toggleSpecificTVEpisode(item, seasonNumber, episodeNumber, options={}) {
   const wasEpisodeDetail = Boolean(els.detailBody?.querySelector('.detail-back-button[data-tv-season]'));
   const wasSeasonDetail = Boolean(els.detailBody?.querySelector('.detail-back-button[data-tv-series]'));
   const alreadyWatched = isTVEpisodeLogged(item, seasonNumber, episodeNumber);
+  if(alreadyWatched&&!options.undoOriginal){openConsumptionManager(item,'episode:'+seasonNumber+':'+episodeNumber);return;}
   const loggedNow = !alreadyWatched;
 
   if (alreadyWatched) {
@@ -4970,6 +5019,9 @@ async function markTVSeasonWatched(item, seasonNumber) {
   const allWatched = aired.length > 0 && aired.every(ep => isTVEpisodeLogged(item, seasonNumber, ep.episode_number));
 
   if (allWatched) {
+    const repeat=repeatHistoryForItem(item.id).find(r=>r.kind==='episode-watched'&&Number(r.seasonNumber)===Number(seasonNumber)&&(r.rewatch||r.repeatLogged||r.explicitRepeat));
+    if(repeat){openConsumptionManager(item,repeatTargetKey(repeat));return;}
+    if(!confirm('Clear the original watched marks for this season? To log a rewatch, choose an episode instead.'))return;
     for (const episode of aired) removeTVEpisodeHistory(item, seasonNumber, episode.episode_number);
   } else {
     await maybeMarkEarlierTVSeasonsWatched(item, seasonNumber);
@@ -5496,7 +5548,8 @@ function isYouTubeVideoLogged(item, videoId) {
   );
 }
 
-async function toggleSpecificYouTubeVideo(item, videoId) {
+async function toggleSpecificYouTubeVideo(item, videoId, options={}) {
+  if(isYouTubeVideoLogged(item,videoId)&&!options.undoOriginal){openConsumptionManager(item,'video:'+videoId);return;}
   const playlist = await getPlaylistCached(item.providerId);
   const index = playlist.items.findIndex(video => video.videoId === videoId);
   if (index < 0) throw new Error('Could not find that video in the playlist.');
@@ -5549,14 +5602,17 @@ const BASE_ITEM_TYPE_OPTIONS = [
 ];
 
 const MAIN_ADD_KIND_OPTIONS = Object.freeze([
-  { value: 'workout', label: 'Workouts', parent: 'workout' },
-  { value: 'movie', label: 'Movies', parent: 'movie' },
-  { value: 'tv', label: 'TV', parent: 'tv' },
-  { value: 'book', label: 'Books', parent: 'book' },
-  { value: 'artist', label: 'Music', parent: 'music', subtype: 'artist' },
-  { value: 'food', label: 'Food', parent: 'food', subtype: 'manual' },
-  { value: 'game', label: 'Games', parent: 'game', subtype: 'video-game' },
-  { value: 'event', label: 'Events', parent: 'event', subtype: 'live-event' }
+  {value:'movie',label:'Movies',parent:'movie'},
+  {value:'tv',label:'TV shows',parent:'tv'},
+  {value:'book',label:'Books',parent:'book'},
+  {value:'restaurant',label:'Restaurants',parent:'food',subtype:'restaurant'},
+  {value:'recipe',label:'Personal recipes',parent:'food',subtype:'recipe'},
+  {value:'workout',label:'Workouts',parent:'workout'},
+  {value:'playlist',label:'YouTube playlists',parent:'workout'},
+  {value:'youtube',label:'YouTube videos',parent:'youtube'},
+  {value:'song',label:'Songs',parent:'music',subtype:'song'},
+  {value:'artist',label:'Artists',parent:'music',subtype:'artist'},
+  {value:'concert',label:'Concerts',parent:'music',subtype:'concert'}
 ]);
 const DEFAULT_LOG_TYPE_KEYS = Object.freeze(MAIN_ADD_KIND_OPTIONS.map(option => option.value));
 
@@ -5564,10 +5620,7 @@ function logTypePrefsStorageKey(user = currentUser) {
   return `${LOG_TYPE_PREFS_KEY}.${user?.id || 'local'}`;
 }
 function enabledLogTypeKeys(user = currentUser) {
-  const saved = loadJSON(logTypePrefsStorageKey(user), null);
-  if (!Array.isArray(saved) || !saved.length) return new Set(DEFAULT_LOG_TYPE_KEYS);
-  const valid = saved.filter(value => DEFAULT_LOG_TYPE_KEYS.includes(value));
-  return new Set(valid.length ? valid : DEFAULT_LOG_TYPE_KEYS);
+  return new Set(DEFAULT_LOG_TYPE_KEYS);
 }
 function saveEnabledLogTypeKeys(values, user = currentUser) {
   const valid = [...new Set((values || []).filter(value => DEFAULT_LOG_TYPE_KEYS.includes(value)))];
@@ -5702,6 +5755,7 @@ function kindForCurrentForm(item = null) {
   const raw = String(els.itemSourceType?.value || '');
   if (raw.startsWith('custom:')) return raw;
   const parent = formParentType();
+  if (parent === 'workout' && (els.itemUsePlaylist?.checked || (item && isYouTubePlaylistItem(item)))) return 'playlist';
   const subtype = els.itemSubtype?.value || formSubtypeForItem(getSourceType(item), item);
   if (parent === 'food' && subtype === 'restaurant') return 'restaurant';
   if (parent === 'food' && subtype === 'recipe') return 'recipe';
@@ -5716,18 +5770,11 @@ function kindForCurrentForm(item = null) {
 
 function refreshItemKindChoices(preferredKind = '', actionOverride = '') {
   if (!els.itemKindChoice) return;
-  const enabled = enabledLogTypeKeys();
-  const base = MAIN_ADD_KIND_OPTIONS.filter(option => enabled.has(option.value));
-  const custom = customAddKindOptions('');
-  const options = [
-    ...base,
-    ...custom,
-    { value: 'new-type', label: 'Create your own…', parent: 'other', createNew: true }
-  ];
+  const options = [...MAIN_ADD_KIND_OPTIONS];
   const seen = new Set();
   const uniqueOptions = options.filter(option => option?.value && !seen.has(option.value) && seen.add(option.value));
   const current = preferredKind || els.itemKindChoice.value || uniqueOptions[0]?.value || 'new-type';
-  if (current && !uniqueOptions.some(option => option.value === current)) {
+  if (els.editingId?.value && current && !uniqueOptions.some(option => option.value === current)) {
     const legacy = [...Object.values(ADD_ACTION_KIND_OPTIONS).flat(), ...UNIVERSAL_ADD_KIND_OPTIONS].find(option => option.value === current);
     if (legacy) uniqueOptions.unshift(legacy);
   }
@@ -5746,7 +5793,7 @@ function setUnderlyingFormTypeForKind(kind) {
   configureItemSubtype(true);
   if (option.subtype && els.itemSubtype) els.itemSubtype.value = option.subtype;
   if (els.itemSubcategory && !String(kind || '').startsWith('custom:')) {
-    const suggested = option.value === 'artist' ? 'Artist' : option.value === 'game' ? 'Video Game' : option.value === 'event' ? 'Live Event' : '';
+    const suggested = ({artist:'Artist',song:'Song',concert:'Concert',restaurant:'Restaurant',recipe:'Recipe'})[option.value] || '';
     if (!els.editingId?.value || !els.itemSubcategory.value) els.itemSubcategory.value = suggested;
   }
 }
@@ -5755,6 +5802,8 @@ function applyItemKindChoice(clearSource = false) {
   if (!els.itemKindChoice) return;
   if (clearSource) clearSourceSelectionForTypeChange();
   setUnderlyingFormTypeForKind(els.itemKindChoice.value);
+  if (els.itemFindSource) els.itemFindSource.value = 'auto';
+  if (els.itemUsePlaylist) els.itemUsePlaylist.checked = els.itemKindChoice.value === 'playlist';
   updateItemFormForType();
 }
 
@@ -5787,8 +5836,8 @@ function formParentType() {
 function refreshItemTypeOptions(preferredValue = '') {
   if (!els.itemSourceType) return;
   const current = preferredValue || els.itemSourceType.value || 'tv';
-  const base = BASE_ITEM_TYPE_OPTIONS.map(([value,label], order) => ({ value, label, order, custom: false }));
-  const custom = state.customTypes.map((entry, index) => ({ value: `custom:${entry.type}`, label: entry.label || getTypeLabel(entry.type), order: 100 + index, custom: true }));
+  const base = BASE_ITEM_TYPE_OPTIONS.filter(([value])=>els.editingId?.value || ['tv','movie','book','music','food','workout','youtube'].includes(value)).map(([value,label], order) => ({ value, label, order, custom: false }));
+  const custom = (els.editingId?.value ? state.customTypes : []).map((entry, index) => ({ value: `custom:${entry.type}`, label: entry.label || getTypeLabel(entry.type), order: 100 + index, custom: true }));
   const options = [...base, ...custom].sort((a,b) => {
     const au = typeUsageCount(a.value), bu = typeUsageCount(b.value);
     if (au !== bu) return bu - au;
@@ -5960,11 +6009,12 @@ function openItemModal(id = '', defaultQueueStatus = 'library') {
 }
 
 function resetItemForm(defaultQueueStatus = 'library') {
+  clearRecipeReuse(false);
   els.itemForm.reset();
   delete els.itemForm.dataset.sourceTypeHint;
   els.editingId.value = '';
   refreshItemTypeOptions();
-  const preferredAdd = preferredAddKindFromUsage();
+  const preferredAdd = {kind:'movie',action:'watched'};
   if (els.itemActionChoice) els.itemActionChoice.value = preferredAdd.action;
   refreshItemKindChoices(preferredAdd.kind, preferredAdd.action);
   setUnderlyingFormTypeForKind(preferredAdd.kind);
@@ -6047,7 +6097,7 @@ function resetItemForm(defaultQueueStatus = 'library') {
 
 const FORM_SUBTYPE_OPTIONS = {
   music: [
-    { value: 'artist', label: 'Artist' }
+    { value: 'artist', label: 'Artist' }, { value: 'song', label: 'Song' }, { value: 'concert', label: 'Concert' }, {value:'album',label:'Album'}
   ],
   food: [
     { value: 'manual', label: 'Food' },
@@ -6066,7 +6116,8 @@ const FORM_SUBTYPE_OPTIONS = {
 
 function formSubtypeForItem(sourceType, item = null) {
   const label = cleanTypeLabel(item?.subcategory || '').toLowerCase();
-  if (sourceType === 'artist') return 'artist';
+  if (['artist','song','concert'].includes(sourceType)) return sourceType;
+  if (sourceType === 'music') return 'album';
   if (sourceType === 'restaurant') return 'restaurant';
   if (sourceType === 'recipe') return 'recipe';
   if (sourceType === 'video-game') return 'video-game';
@@ -6181,7 +6232,7 @@ function automaticFormSourceType() {
   const visibleSubtype = cleanTypeLabel(els.itemSubcategory?.value || '').toLowerCase();
   if (parent === 'shopping') return 'place';
   if (parent === 'workout') return 'workout';
-  if (parent === 'music') return 'artist';
+  if (parent === 'music') return ({artist:'artist',song:'song',concert:'concert',album:'music'})[els.itemSubtype?.value] || 'artist';
   if (parent === 'food') {
     if (/restaurant/.test(visibleSubtype) || els.itemSubtype?.value === 'restaurant') return 'restaurant';
     if (/recipe/.test(visibleSubtype) || els.itemSubtype?.value === 'recipe') return 'recipe';
@@ -6233,6 +6284,7 @@ function selectedLookupSourceType() {
   const findSource = els.itemFindSource?.value || 'auto';
   const sourceKey = findSource === 'auto' ? defaultFindSourceForType(automatic) : findSource;
   if (sourceKey === 'google-places' && automatic === 'restaurant') return 'restaurant';
+  if (sourceKey === 'manual' && ['movie','tv','book','restaurant','recipe','workout','youtube','song','artist','concert'].includes(automatic)) return automatic;
   return FIND_SOURCE_CONFIG[sourceKey]?.sourceType || automatic;
 }
 
@@ -6456,13 +6508,14 @@ function updateItemFormForType() {
     if (parentType === 'food') {
       if (/restaurant/.test(lower)) els.itemSubtype.value = 'restaurant';
       else if (/recipe/.test(lower)) els.itemSubtype.value = 'recipe';
-      else els.itemSubtype.value = 'manual';
+      else if (!['restaurant','recipe'].includes(els.itemSubtype.value)) els.itemSubtype.value = 'manual';
     } else if (parentType === 'game') {
       els.itemSubtype.value = /board/.test(lower) ? 'board-game' : 'video-game';
     } else if (parentType === 'event') {
       els.itemSubtype.value = /personal|vacation|trip|occasion/.test(lower) ? 'personal-event' : 'live-event';
     } else if (parentType === 'music') {
-      els.itemSubtype.value = 'artist';
+      const preferred = ({artist:'artist',song:'song',concert:'concert',album:'album'})[lower];
+      if(preferred)els.itemSubtype.value=preferred;
     }
   }
 
@@ -6558,6 +6611,7 @@ function updateItemFormForType() {
   syncItemStatusPicker();
   if (els.manualTitle) els.manualTitle.placeholder = 'Enter title manually';
   if (els.itemLinkLabel) els.itemLinkLabel.placeholder = sourceType === 'recipe' ? 'Recipe source (optional)' : 'Link label (optional)';
+  syncRecipeReuse();
 }
 
 function updateReminderFormFields() {
@@ -6759,6 +6813,7 @@ function selectCatalogueResult(result) {
 
 function resetTVDraftSetup() {
   state.tvDraftProviderId = '';
+  if(els.tvMarkAllWatched)els.tvMarkAllWatched.hidden=false;
   state.tvDraftWatched = new Set();
   state.tvDraftInitialWatched = new Set();
   state.tvDraftBulkBaseline = null;
@@ -6821,6 +6876,11 @@ async function prepareTVWatchSetup(providerId, itemId = '') {
   renderTVWatchSetup();
 }
 
+function existingTVAddItem(){
+  if(els.editingId?.value||!state.tvDraftProviderId)return null;
+  return state.items.find(item=>getSourceType(item)==='tv'&&String(item.providerId||'')===String(state.tvDraftProviderId))||null;
+}
+
 function renderTVWatchSetup() {
   if (!els.tvWatchSetupList) return;
   if (!state.tvDraftSeasons.length) {
@@ -6831,6 +6891,9 @@ function renderTVWatchSetup() {
   }
 
   if (els.tvProgressFields) els.tvProgressFields.hidden = false;
+  const openSeasons=new Set([...els.tvWatchSetupList.querySelectorAll('details[data-tv-draft-season][open]')].map(node=>node.dataset.tvDraftSeason));
+  const logExisting=existingTVAddItem();
+  const priorKeys=new Set(logExisting?repeatTargets(logExisting,repeatHistoryForItem(logExisting.id),'tv').map(t=>t.seasonNumber+':'+t.episodeNumber):[]);
   let airedCount = 0;
   let selectedCount = 0;
   const html = state.tvDraftSeasons.map((season, seasonIndex) => {
@@ -6847,16 +6910,16 @@ function renderTVWatchSetup() {
         <span class="tv-watch-check">✓</span>
         <span class="tv-watch-episode-copy">
           <strong>E${ep.episode_number} · ${escapeHtml(ep.name || 'Episode')}</strong>
-          <small>${escapeHtml([ep.air_date || '', checked ? 'watched' : !available ? 'not aired yet' : ''].filter(Boolean).join(' · '))}</small>
+          <small>${escapeHtml([ep.air_date || '', !available?'not aired yet':logExisting?(priorKeys.has(key)?(checked?'Rewatch selected':'Previously watched'):(checked?'First watch selected':'')):(checked?'watched':'')].filter(Boolean).join(' · '))}</small>
         </span>
       </label>`;
     }).join('');
-    return `<details class="tv-watch-season">
+    return `<details class="tv-watch-season" data-tv-draft-season="${season.seasonNumber}" ${openSeasons.has(String(season.seasonNumber))?'open':''}>
       <summary>
         <span><strong>Season ${season.seasonNumber}</strong><small>${season.episodes.length} episodes${season.airDate ? ` · ${escapeHtml(season.airDate.slice(0,4))}` : ''}</small></span>
-        <span class="tv-watch-season-actions">
+        ${logExisting?'':`<span class="tv-watch-season-actions">
           <button class="tv-season-mark-button${seasonSelected ? ' is-complete' : ''}" type="button" data-tv-draft-season-action="${season.seasonNumber}">${seasonSelected ? '✓ Watched' : 'Mark season watched'}</button>
-        </span>
+        </span>`}
       </summary>
       <div class="tv-watch-episodes">${episodes}</div>
     </details>`;
@@ -6864,9 +6927,10 @@ function renderTVWatchSetup() {
 
   els.tvWatchSetupList.innerHTML = html;
   if (els.tvWatchSetupStatus) {
-    els.tvWatchSetupStatus.textContent = `${selectedCount} of ${airedCount} aired episodes marked watched. Future episodes are ignored until they air.`;
+    els.tvWatchSetupStatus.textContent = logExisting?`${selectedCount} selected. Choose episodes watched on this date; previous watches are automatically logged as rewatches.`:`${selectedCount} of ${airedCount} aired episodes marked watched. Future episodes are ignored until they air.`;
   }
   if (els.tvMarkAllWatched) {
+    els.tvMarkAllWatched.hidden=Boolean(logExisting);
     els.tvMarkAllWatched.textContent = state.tvDraftBulkBaseline instanceof Set ? '↶ Undo series complete' : '✓ Mark series complete';
   }
 }
@@ -6881,6 +6945,7 @@ function handleTVDraftEpisodeToggle(event) {
 }
 
 function handleTVDraftSeasonAction(event) {
+  if(existingTVAddItem())return;
   const button = event.target.closest('[data-tv-draft-season-action]');
   if (!button) return;
   event.preventDefault();
@@ -6914,6 +6979,7 @@ function handleTVDraftSeasonAction(event) {
 }
 
 function toggleAllTVDraftEpisodes() {
+  if(existingTVAddItem())return;
   if (state.tvDraftBulkBaseline instanceof Set) {
     state.tvDraftWatched = new Set(state.tvDraftBulkBaseline);
     state.tvDraftBulkBaseline = null;
@@ -6948,7 +7014,7 @@ async function persistTVDraftWatchHistory(item) {
   const existingRecords = state.history.filter(entry => entry.kind === 'episode-watched' && entry.sourceItemId === item.id);
   for (const entry of existingRecords) {
     const key = tvDraftEpisodeKey(entry.seasonNumber, entry.episodeNumber);
-    if (!state.tvDraftWatched.has(key)) removeTVEpisodeHistory(item, entry.seasonNumber, entry.episodeNumber);
+    if(!state.tvDraftWatched.has(key)&&!existingRecords.some(r=>tvDraftEpisodeKey(r.seasonNumber,r.episodeNumber)===key&&(r.rewatch||r.repeatLogged||r.explicitRepeat)))removeTVEpisodeHistory(item,entry.seasonNumber,entry.episodeNumber);
   }
 
   const bulkBaseline = state.tvDraftBulkBaseline instanceof Set ? state.tvDraftBulkBaseline : null;
@@ -6970,7 +7036,7 @@ async function persistTVDraftWatchHistory(item) {
 
   if (bulkToken) {
     item.seriesCompletionToken = bulkToken;
-    state.history = state.history.filter(entry => !(entry.kind === 'series-watched' && entry.sourceItemId === item.id));
+    state.history = state.history.filter(entry => !(entry.kind === 'series-watched' && entry.sourceItemId === item.id && !entry.rewatch && !entry.repeatLogged && !entry.explicitRepeat));
     addHistoryRecord({
       sourceItemId: item.id, type: item.type, typeLabel: getItemTypeLabel(item), date: '', showOnCalendar: false,
       kind: 'series-watched', title: item.title, subtitle: item.subtitle || '', notes: item.notes || '', rating: Number(item.rating || 0),
@@ -7023,6 +7089,7 @@ async function saveItemFromForm(event) {
   const buddyFriendId = startBuddyAfterSave ? (els.itemBuddyWatchPerson?.value || '') : '';
   const sourceType = selectedFormSourceType();
   const editing = findItem(els.editingId.value);
+  if(!editing && sourceType==='recipe' && trySaveReusedRecipe())return;
   const selectedActionCategory = normalizeAddActionCategory(editing?.actionCategory || addActionForKind(els.itemKindChoice?.value || '') || 'other');
   let title = els.manualTitle.value.trim();
   let provider = els.provider.value;
@@ -7160,7 +7227,7 @@ async function saveItemFromForm(event) {
   if (logFromAdd && sourceType === 'tv') {
     const newlySelectedTVKeys = [...state.tvDraftWatched].filter(key => !state.tvDraftInitialWatched.has(key));
     if (!newlySelectedTVKeys.length) {
-      showFormMessage('Select at least one newly watched episode to log.', true);
+      showFormMessage('Select at least one episode to log.', true);
       return;
     }
   }
@@ -7204,6 +7271,23 @@ async function saveItemFromForm(event) {
   if (libraryCollision) {
     if (editing) {
       showFormMessage(`“${libraryCollision.title}” is already the Library item for this content.`, true);
+    } else if(logFromAdd && getSourceType(libraryCollision)==='tv'){
+      await logExistingTVSelection(libraryCollision,logDate);
+    } else if(logFromAdd && repeatTargets(libraryCollision,repeatHistoryForItem(libraryCollision.id),getSourceType(libraryCollision)).length){
+      const targets=repeatTargets(libraryCollision,repeatHistoryForItem(libraryCollision.id),getSourceType(libraryCollision));
+      if(targets.length===1){
+        const repeatedDate=getSourceType(libraryCollision)==='book'?(els.bookEndDate?.value||logDate):logDate;
+        if(!validPastDate(repeatedDate,todayString())){showFormMessage('Choose today or an earlier date.',true);return;}
+        if(consumptionSaving)return;
+        consumptionSaving=true;
+        try{
+          if(saveConsumptionLog(libraryCollision,targets[0],repeatedDate,{notes:els.itemNote.value.trim()||undefined,comment:els.itemComment?.value?.trim()||'',people:parseItemPeople(els.itemPeople?.value||''),rating:Number(els.itemRating?.value||libraryCollision.rating||0)})){
+            els.itemModal.close();placeConsumptionNotice();
+          }
+        }finally{consumptionSaving=false;}
+      }else{
+        els.itemModal.close();openConsumptionManager(libraryCollision,null,logDate);
+      }
     } else {
       els.itemModal.close();
       await openDetails(libraryCollision.id);
@@ -7744,7 +7828,7 @@ const LOADING_TIPS = [
   () => 'Use Collections to group items from different types into one shelf.',
   () => 'A half-star works too: tap the left half of a star to save a .5 rating.',
   () => 'Add a date when you log something and Omni can use it for Calendar and Recent sorting.',
-  () => 'For TV, logging an episode can spot friends watching the same show and offer a Buddy Watch.'
+  () => 'Open Daily picks to find five recommendations per category.'
 ];
 
 function loadingTipText() {
@@ -7935,7 +8019,7 @@ async function renderTVDetails(item) {
       <div class="episode-row-actions">
         <span class="watched-label">${isLogged ? 'WATCHED' : ep.episode_number === episodeNumber ? 'NEXT' : ''}</span>
         ${inlineEpisodeRatingMarkup(item, seasonNumber, ep.episode_number)}
-        <button class="episode-check-button${isLogged ? ' is-checked' : ''}" type="button" data-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="${isLogged ? `Mark episode ${ep.episode_number} not watched` : `Mark episode ${ep.episode_number} watched`}" title="${isLogged ? 'Mark not watched' : 'Mark watched'}">✓</button>
+        <button class="episode-check-button${isLogged ? ' is-checked' : ''}" type="button" data-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="${isLogged ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${isLogged ? 'Log rewatch or manage history' : 'Mark watched'}">${isLogged?repeatIcon:'✓'}</button>
         <button class="detail-arrow-button" type="button" data-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="Open episode ${ep.episode_number}">→</button>
       </div>
     </div>`;
@@ -7977,7 +8061,7 @@ async function renderTVSeasonDetail(item, seasonNumber) {
         <div class="episode-row-actions">
           <span class="watched-label">${isLogged ? 'WATCHED' : isNext ? 'NEXT' : ''}</span>
           ${inlineEpisodeRatingMarkup(item, seasonNumber, ep.episode_number)}
-        <button class="episode-check-button${isLogged ? ' is-checked' : ''}" type="button" data-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="${isLogged ? `Mark episode ${ep.episode_number} not watched` : `Mark episode ${ep.episode_number} watched`}" title="${isLogged ? 'Mark not watched' : 'Mark watched'}">✓</button>
+        <button class="episode-check-button${isLogged ? ' is-checked' : ''}" type="button" data-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="${isLogged ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${isLogged ? 'Log rewatch or manage history' : 'Mark watched'}">${isLogged?repeatIcon:'✓'}</button>
           <button class="detail-arrow-button" type="button" data-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="Open episode ${ep.episode_number}">→</button>
         </div>
       </div>`;
@@ -8026,7 +8110,7 @@ async function renderTVEpisodeDetail(item, seasonNumber, episodeNumber) {
         overview: episode.overview || ''
       })}
       <div class="detail-actions">
-        <button class="primary-button" type="button" data-check-tv-episode="${episodeNumber}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}">${isTVEpisodeLogged(item, seasonNumber, episodeNumber) ? '✓ Mark not watched' : '✓ Mark watched'}</button>
+        <button class="primary-button" type="button" data-check-tv-episode="${episodeNumber}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}">${isTVEpisodeLogged(item, seasonNumber, episodeNumber) ? 'Log rewatch / history' : '✓ Mark watched'}</button>
       </div>
       ${credits.length ? `<section class="detail-section"><h3>People</h3><p>${escapeHtml(credits.join(' · '))}</p></section>` : ''}
     `;
@@ -8049,7 +8133,7 @@ async function renderWorkoutDetails(item) {
       <div><div class="list-title">${escapeHtml(video.title)}</div><div class="list-meta">${escapeHtml(video.channelTitle || '')}${Number.isFinite(video.position) ? ` · ${video.position + 1} of ${playlist.items.length}` : ''}</div></div>
       <div class="episode-row-actions">
         <span class="watched-label">${isLogged || i < index ? 'DONE' : i === index ? 'NEXT' : ''}</span>
-        <button class="episode-check-button${isLogged ? ' is-checked' : ''}" type="button" data-check-youtube-video="${escapeAttr(video.videoId)}" data-item-id="${item.id}" aria-pressed="${isLogged}" aria-label="${isLogged ? `Mark ${escapeAttr(video.title)} not watched` : `Mark ${escapeAttr(video.title)} watched`}">✓</button>
+        <button class="episode-check-button${isLogged ? ' is-checked' : ''}" type="button" data-check-youtube-video="${escapeAttr(video.videoId)}" data-item-id="${item.id}" aria-pressed="${isLogged}" aria-label="${isLogged ? `Log ${escapeAttr(video.title)} again or manage history` : `Mark ${escapeAttr(video.title)} watched`}">${isLogged?repeatIcon:'✓'}</button>
         <button class="detail-arrow-button" type="button" data-youtube-video="${escapeAttr(video.videoId)}" data-item-id="${item.id}" aria-label="Open ${escapeAttr(video.title)}">→</button>
       </div>
     </div>`;
@@ -8086,7 +8170,7 @@ async function renderYouTubeVideoDetail(item, videoId) {
       <button class="detail-back-button" type="button" data-youtube-playlist="true" data-item-id="${item.id}">← Playlist</button>
       ${libraryDetailHero({ type:`${getItemTypeLabel(item).toUpperCase()} · YOUTUBE VIDEO`, title:snippet.title || 'Video', image, subtitle:meta, overview:snippet.description || '' })}
       <div class="detail-actions library-detail-actions">
-        <button class="primary-button" type="button" data-check-youtube-video="${escapeAttr(videoId)}" data-item-id="${item.id}" aria-pressed="${isYouTubeVideoLogged(item, videoId)}">${isYouTubeVideoLogged(item, videoId) ? '✓ Mark not watched' : '✓ Mark watched'}</button>
+        <button class="primary-button" type="button" data-check-youtube-video="${escapeAttr(videoId)}" data-item-id="${item.id}" aria-pressed="${isYouTubeVideoLogged(item, videoId)}">${isYouTubeVideoLogged(item, videoId) ? 'Log rewatch / history' : '✓ Mark watched'}</button>
         <a class="secondary-button detail-link-button" href="https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}" target="_blank" rel="noopener">Open on YouTube ↗</a>
         ${libraryDetailActionContents(item)}
       </div>
@@ -8582,10 +8666,7 @@ function buddyWatchItemActionMarkup(item) {
   return `<button class="secondary-button buddy-watch-item-action" type="button" data-buddy-watch-item="${escapeAttr(item.id)}">Buddy Watch</button>`;
 }
 
-function mobileCollectionActionMarkup(item) {
-  if (!item) return '';
-  return `<button class="secondary-button library-detail-mobile-collection-button" type="button" data-library-add-album="${escapeAttr(item.id)}">+ Collection</button>`;
-}
+function mobileCollectionActionMarkup() { return ''; }
 
 function libraryDetailActionContents(item, { leading = '', trailing = '' } = {}) {
   return `${leading}${queueMoveControls(item)}${buddyWatchItemActionMarkup(item)}${mobileCollectionActionMarkup(item)}${trailing}`;
@@ -9176,7 +9257,7 @@ function openBookProgress(item) {
   els.progressTotalPages.value = item.progress?.totalPages || '';
   const completeButton = els.bookProgressModal?.querySelector('[data-book-mark-complete-progress]');
   if (completeButton) {
-    completeButton.textContent = item.completedAt ? '↶ Mark unread' : '✓ Mark book complete';
+    completeButton.textContent = item.completedAt ? 'Log reread / history' : '✓ Mark book complete';
     completeButton.classList.toggle('is-complete', Boolean(item.completedAt));
   }
   renderBookPeriodsEditor(item);
@@ -9354,7 +9435,8 @@ function getCalendarEntries(options = {}) {
   const savedItems = state.items
     .filter(item => {
       const sourceType = getSourceType(item);
-      if (!item.date || ['book','activity'].includes(sourceType) || (respectVisibility && item.calendarHidden)) return false;
+      if (!allowedItem(item) || !item.date || ['book','activity'].includes(sourceType) || (respectVisibility && item.calendarHidden)) return false;
+      if(repeatHistoryForItem(item.id).some(r=>r.legacyRepeatBaseline&&r.date===item.date))return false;
       // + Calendar schedules a live event in Up Next first. The tracked Calendar
       // only receives it after the explicit check in that Up Next calendar row.
       if (['event', 'concert'].includes(sourceType) && item.queueCalendarScheduled === true && item.calendarTracked !== true) return false;
@@ -9382,14 +9464,15 @@ function getCalendarEntries(options = {}) {
     .flatMap(item => bookReadingCalendarEntries(item));
 
   const activityRanges = state.items
-    .filter(item => getSourceType(item) === 'activity' && (!respectVisibility || !item.calendarHidden))
+    .filter(item => allowedItem(item) && getSourceType(item) === 'activity' && (!respectVisibility || !item.calendarHidden))
     .flatMap(item => activityCalendarEntries(item));
 
   const historyEntries = state.history.filter(entry => {
     if (respectVisibility && entry.showOnCalendar === false) return false;
     const source = entry.sourceItemId ? findItem(entry.sourceItemId) : null;
+    if (!allowedLog(entry, source)) return false;
     if (respectVisibility && source?.calendarHidden) return false;
-    if (entry.kind === 'book-finished') {
+    if (entry.kind === 'book-finished' && !entry.rewatch && !entry.repeatLogged) {
       const source = entry.sourceItemId ? findItem(entry.sourceItemId) : null;
       if (source && getBookReadingPeriods(source).length) return false;
     }
@@ -9957,6 +10040,7 @@ function openCalendarGroup(groupKey, date) {
         </div>
         <div class="calendar-event-actions">
           ${editButton}
+          ${entry.rewatch||entry.repeatLogged?'<button class="quiet-button omni-repeat-remove" type="button" data-remove-repeat-entry="'+escapeAttr(entry.id)+'" data-diary-repeat-remove>Remove log</button>':''}
           ${entry.sourceItemId ? `<button class="quiet-button calendar-open-source" type="button" data-open-source-id="${escapeAttr(entry.sourceItemId)}">Open source</button>` : ''}
         </div>
       </article>`;
@@ -10006,6 +10090,7 @@ function openHistoryEdit(id) {
   els.historyEditShowCalendar.checked = entry.showOnCalendar !== false;
   setHistoryRating(Number(entry.rating ?? source?.rating ?? 0));
   syncHistoryRecommendHeart(source);
+  const prior=els.historyEditModal.querySelector('.omni-history-repeat-action');if(prior)prior.remove();
   showDialogAtTop(els.historyEditModal);
 }
 
@@ -10093,6 +10178,7 @@ function deleteHistoryEdit() {
   const id = els.historyEditId?.value;
   const entry = state.history.find(record => record.id === id);
   if (!entry) return;
+  if(entry.rewatch||entry.repeatLogged){els.historyEditModal.close();removeConsumptionLog(entry.id);return;}
   if (!confirm(`Delete tracked entry “${entry.title}”?`)) return;
   state.history = state.history.filter(record => record.id !== id);
   saveHistory();
@@ -10340,7 +10426,7 @@ function setDiscoverMode(mode) {
   updateDiscoverModeUI();
   (document.body.classList.contains('native-app') ? document.querySelector('main') : window)?.scrollTo({ top: 0, behavior: 'smooth' });
   resetDiscoverFeed(false);
-  loadMoreDiscoverFeed();
+  renderDiscover();
 }
 
 function normalizedUpcomingHorizonDays() {
@@ -10361,18 +10447,23 @@ function updateDiscoverModeUI() {
     tab.classList.toggle('is-active', active);
     tab.setAttribute('aria-selected', String(active));
   });
-  if (els.discoverFeedIntroText) els.discoverFeedIntroText.textContent = copy[mode];
+  const daily = mode === 'for-you';
+  $('#dailyCategoryField')?.toggleAttribute('hidden', !daily);
+  $('#releaseFilters')?.toggleAttribute('hidden', daily);
+  if (els.discoverFeedSentinel) els.discoverFeedSentinel.hidden = daily;
+  if (els.discoverFeedIntroText) els.discoverFeedIntroText.textContent = daily ? 'Up to five recommendations per category each day. Your votes improve future picks.' : 'New and upcoming releases, filtered by category.';
   syncDiscoverTypeFilterUI();
   if (els.discoverGenreFilter) els.discoverGenreFilter.value = state.discoverPrefs.genre || 'all';
   if (els.discoverUpcomingWindow) els.discoverUpcomingWindow.value = String(normalizedUpcomingHorizonDays());
   if (els.discoverUpcomingWindowField) els.discoverUpcomingWindowField.hidden = mode !== 'new';
   if (els.discoverFeedSection) els.discoverFeedSection.hidden = false;
-  if (els.discoverSearchForm) els.discoverSearchForm.hidden = false;
-  if (els.refreshDiscover) els.refreshDiscover.textContent = mode === 'for-you' ? 'Shuffle' : 'Refresh';
+  if (els.discoverSearchForm) els.discoverSearchForm.hidden = daily;
+  if (els.refreshDiscover) els.refreshDiscover.textContent = 'Refresh';
 }
 
 async function renderDiscover(force = false) {
   if (!els.discoverStatus) return;
+  if (state.discoverMode !== 'new') { state.discoverMode = 'for-you'; updateDiscoverModeUI(); return renderDailyPicks(force); }
   if (selectedDiscoverGenre()) await ensureDiscoverGenreCatalog();
   else ensureDiscoverGenreCatalog().catch(console.warn);
   if (!DISCOVER_MODES.has(state.discoverMode)) state.discoverMode = 'for-you';
@@ -10786,7 +10877,7 @@ function resetDiscoverFeed(clearApiCache = false) {
 }
 
 function setupDiscoverInfiniteScroll() {
-  if (!els.discoverFeedSentinel || discoverFeedObserver) return;
+  if (state.discoverMode === 'for-you' || !els.discoverFeedSentinel || discoverFeedObserver) return;
   discoverFeedObserver = new IntersectionObserver(entries => {
     if (entries.some(entry => entry.isIntersecting)) loadMoreDiscoverFeed();
   }, { rootMargin: '900px 0px 900px 0px', threshold: 0.01 });
@@ -10794,7 +10885,7 @@ function setupDiscoverInfiniteScroll() {
 }
 
 async function loadMoreDiscoverFeed() {
-  if (!els.discoverFeed || state.discoverFeedLoading || state.discoverFeedDone) return;
+  if (state.discoverMode === 'for-you' || !els.discoverFeed || state.discoverFeedLoading || state.discoverFeedDone) return;
   state.discoverFeedLoading = true;
   state.discoverFeedPage += 1;
   const batchNumber = state.discoverFeedPage;
@@ -10807,6 +10898,7 @@ async function loadMoreDiscoverFeed() {
 
   try {
     const candidates = await collectDiscoverFeedCandidates(batchNumber);
+    if (state.discoverMode === 'for-you') return;
     const requestedContentTypes = normalizedDiscoverContentTypes();
     const selectedContentTypes = new Set(requestedContentTypes);
     musicDiscoverDebug('feed candidates collected', {
@@ -10837,6 +10929,7 @@ async function loadMoreDiscoverFeed() {
         : (mobileDiscover ? 14 : 24);
     let ranked = await rankDiscoverFeedCandidates(fresh, batchSize);
     ranked = diversifyDiscoverFeed(ranked).slice(0, batchSize);
+    if (state.discoverMode === 'for-you') return;
     musicDiscoverDebug('feed batch ranked', {
       mode: state.discoverMode,
       batchNumber,
@@ -12281,7 +12374,6 @@ function discoverGenreAffinity(result, profiles) {
   return prevalence * 140 + quality * 5;
 }
 async function rankDiscoverFeedCandidates(results, batchSize) {
-  loadFollowingSocialContext().catch(() => []);
   const readAuthors = getReadAuthors();
   const authorSet = new Set(readAuthors.map(author => author.toLowerCase()));
   const mode = DISCOVER_MODES.has(state.discoverMode) ? state.discoverMode : 'for-you';
@@ -12292,7 +12384,7 @@ async function rankDiscoverFeedCandidates(results, batchSize) {
   } : {};
   const prelim = (results || []).map(result => {
     let score = Number(result._discoverBoost || 0);
-    const followerLoggedCount = socialFollowerLoggedCount(result);
+    const followerLoggedCount = 0;
     if (followerLoggedCount) score += Math.min(3.2, followerLoggedCount * 1.15);
     const rating = Number(result.rating || 0);
     if (rating) score += Math.min(3, rating / 3.5);
@@ -13183,6 +13275,7 @@ function discoverCardMarkup(result, key, fallbackType) {
         : type === 'restaurant'
           ? [result.rating ? `${Number(result.rating).toFixed(1)}★` : '', result.primaryTypeDisplayName || '', result.formattedAddress || result.subtitle || '', 'Google Maps'].filter(Boolean).join(' · ')
           : [year, rating, streaming].filter(Boolean).join(' · ');
+  const dailyActions = result._daily === true ? dailyPickActions(result,key) : null;
   const queueStatus = item ? getQueueStatus(item) : '';
   const plusLabel = queueStatus === 'upnext' ? '+ Queue' : queueStatus === 'tbr' ? '+ TBR' : '+ Add';
   const libraryOnly = ['music','artist','song','restaurant'].includes(type);
@@ -13192,7 +13285,7 @@ function discoverCardMarkup(result, key, fallbackType) {
   // asset, not actual artist artwork, so render those results as no-image cards.
   const noImage = !artworkUrl || isLastFmGenericArtwork;
   const completeAction = ['tv','movie','book','video-game','board-game'].includes(type)
-    ? `<button class="discover-complete-button${completed ? ' is-complete' : ''}" type="button" data-discover-complete="${escapeAttr(key)}" aria-label="${type === 'tv' ? 'Choose watched seasons or episodes' : completed ? 'Undo completed' : 'Mark completed'}" title="${type === 'tv' ? 'Choose watched seasons / episodes' : completed ? 'Undo watched / read' : 'Mark watched / read'}">${completed && type !== 'tv' ? '↶' : '✓'}</button>`
+    ? `<button class="discover-complete-button${completed ? ' is-complete' : ''}" type="button" data-discover-complete="${escapeAttr(key)}" aria-label="${type === 'tv' ? 'Choose watched seasons or episodes' : completed ? 'Open details' : 'Mark completed'}" title="${type === 'tv' ? 'Choose watched seasons / episodes' : completed ? 'Open details' : 'Mark watched / read'}">✓</button>`
     : '';
   const queueAction = ['tv','movie','book','video-game','board-game'].includes(type)
     ? `<button class="discover-add-button" type="button" data-discover-add="${escapeAttr(key)}">${escapeHtml(plusLabel)}</button>`
@@ -13217,7 +13310,7 @@ function discoverCardMarkup(result, key, fallbackType) {
         ${result.subtitle && ['book','music'].includes(type) ? `<span class="discover-text-card-meta discover-text-card-subtitle">${escapeHtml(result.subtitle)}</span>` : ''}
       </button>
       <div class="discover-card-actions${['event','concert','music','artist','song','restaurant'].includes(type) ? ' no-complete' : ''} discover-text-card-actions">
-        ${restaurantAction || `${completeAction}${queueAction}${libraryAction}`}
+        ${dailyActions ?? (restaurantAction || `${completeAction}${queueAction}${libraryAction}`)}
       </div>
     </article>`;
   }
@@ -13234,7 +13327,7 @@ function discoverCardMarkup(result, key, fallbackType) {
       ${meta ? `<p class="discover-card-meta">${escapeHtml(meta)}</p>` : ''}
       ${result.subtitle && ['book','music'].includes(type) ? `<p class="discover-card-subtitle">${escapeHtml(result.subtitle)}</p>` : ''}
       <div class="discover-card-actions${['event','concert','music','artist','song','restaurant'].includes(type) ? ' no-complete' : ''}">
-        ${completeAction}${queueAction}${libraryAction}
+        ${dailyActions ?? `${completeAction}${queueAction}${libraryAction}`}
       </div>
     </div>
   </article>`;
@@ -13355,6 +13448,8 @@ async function handleRestaurantQuickAddChoice(event) {
 }
 
 async function handleDiscoverClick(event) {
+  const daily = event.target.closest('[data-daily-vote],[data-daily-save]');
+  if (daily) { handleDailyPickAction(daily); return; }
   const complete = event.target.closest('[data-discover-complete]');
   if (complete) {
     const key = complete.dataset.discoverComplete;
@@ -13367,8 +13462,7 @@ async function handleDiscoverClick(event) {
         picker?.scrollIntoView({ block: 'start', behavior: 'smooth' });
       });
     } else if (result && isDiscoverCompleted(result)) {
-      // Undo is an explicit action and can happen immediately.
-      await markDiscoverCompleted(key, { promptForRating: false });
+      await openDiscoverDetail(key);
     } else if (result) {
       // New completion is provisional until the quick-add Continue button.
       openDiscoverRatingPrompt(key, { completionIntent: true });
@@ -13661,7 +13755,7 @@ function discoverLibraryVisibility(item) {
 }
 
 function findDiscoverItem(result) {
-  return findCanonicalLibraryItem(result) || null;
+  return (result?.dailyItemId ? findItem(result.dailyItemId) : null) || findCanonicalLibraryItem(result) || null;
 }
 
 function ensureDiscoverItem(result, queueStatus = 'library') {
@@ -13709,6 +13803,7 @@ function ensureDiscoverItem(result, queueStatus = 'library') {
     raw: result.raw ? { ...result.raw } : {}
   };
 
+  if (sourceType === 'youtube') { item.featureConfig = {youtubePlaylist: Boolean(result.youtubePlaylist),findSource:'youtube',progressMode:'auto'}; item.progress = {currentIndex:0}; if(result.youtubePlaylist){item.type='workout';item.typeLabel='Workouts';} }
   if (sourceType === 'tv') item.progress = { nextSeason: 1, nextEpisode: 1 };
   if (sourceType === 'book') item.progress = { currentPage: 0, totalPages: Number(result.pageCount || 0), readingPeriods: [] };
   if (sourceType === 'event' || sourceType === 'concert') {
@@ -13750,6 +13845,7 @@ async function markDiscoverCompleted(key, { promptForRating = false } = {}) {
 
   if (result.sourceType === 'book') {
     const wasComplete = Boolean(item.completedAt);
+    if(wasComplete){openConsumptionManager(item,'book-finished');return;}
     discoverBookSaveDebug('book completion start', result, { itemId: item.id, wasComplete });
     await markWholeBookComplete(item, { createReadingPeriod: false });
     discoverBookSaveDebug('book completion saved', result, { itemId: item.id, completedAt: item.completedAt || '', queueStatus: getQueueStatus(item) });
@@ -13760,6 +13856,7 @@ async function markDiscoverCompleted(key, { promptForRating = false } = {}) {
   }
 
   const completed = isDiscoverCompleted(result);
+  if (completed && ['movie','book','youtube'].includes(result.sourceType)) {openConsumptionManager(item);return;}
   if (completed) {
     item.completedAt = '';
     state.history = state.history.filter(entry => !(
@@ -14054,7 +14151,9 @@ async function openDiscoverDetail(key) {
     else if (result.sourceType === 'concert') await renderDiscoverConcertDetail(key);
     else if (result.sourceType === 'restaurant') await renderDiscoverRestaurantDetail(key);
     else if (result.sourceType === 'event') await renderDiscoverEventDetail(key);
-    await appendSocialFollowerContext(result, () => state.openDiscoverKey === key && Boolean(els.detailModal?.open));
+    else if (result.sourceType === 'recipe' && result.dailyItemId) { els.detailModal.close(); openItemModal(result.dailyItemId); return; }
+    else if (result.sourceType === 'youtube') { els.detailBody.innerHTML = detailHero({type:'youtube',title:result.title,image:result.image,subtitle:result.subtitle,overview:result.description}) + '<p><a class="secondary-button" target="_blank" rel="noopener" href="https://www.youtube.com/'+(result.youtubePlaylist?'playlist?list=':'watch?v=')+encodeURIComponent(result.providerId)+'">Open on YouTube</a></p>'; return; }
+    // Personal catalogue only.
   } catch (error) {
     els.detailBody.innerHTML = `<div class="api-error">${escapeHtml(error.message)}</div>`;
   }
@@ -14229,7 +14328,7 @@ async function renderDiscoverTVDetail(key, requestedSeason = null) {
       <div class="episode-row-actions">
         <span class="watched-label">${watched ? 'WATCHED' : ''}</span>
         ${existing ? inlineEpisodeRatingMarkup(existing, seasonNumber, ep.episode_number) : ''}
-        <button class="episode-check-button${watched ? ' is-checked' : ''}" type="button" data-discover-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}" aria-label="${watched ? `Mark episode ${ep.episode_number} not watched` : `Mark episode ${ep.episode_number} watched`}" title="${watched ? 'Mark not watched' : 'Mark watched'}">✓</button>
+        <button class="episode-check-button${watched ? ' is-checked' : ''}" type="button" data-discover-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}" aria-label="${watched ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${watched ? 'Log rewatch or manage history' : 'Mark watched'}">${watched?repeatIcon:'✓'}</button>
         <button class="detail-arrow-button" type="button" data-discover-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}" aria-label="Open episode ${ep.episode_number}">→</button>
       </div>
     </div>`;
@@ -14295,7 +14394,7 @@ async function renderDiscoverTVEpisodeDetail(key, seasonNumber, episodeNumber) {
     })}
     <div class="detail-actions">
       ${existing ? inlineEpisodeRatingMarkup(existing, seasonNumber, episodeNumber) : ''}
-      <button class="primary-button${watched ? ' is-complete' : ''}" type="button" data-discover-check-tv-episode="${episodeNumber}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}">${watched ? '✓ Mark not watched' : '✓ Mark watched'}</button>
+      <button class="primary-button${watched ? ' is-complete' : ''}" type="button" data-discover-check-tv-episode="${episodeNumber}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}">${watched ? 'Log rewatch / history' : '✓ Mark watched'}</button>
     </div>`;
   await appendSocialFollowerContext(result, () => state.openDiscoverKey === key && Boolean(els.detailModal?.open));
 }
@@ -14305,6 +14404,7 @@ async function logDiscoverTVEpisode(key, seasonNumber, episodeNumber) {
   if (!result) return;
   const item = ensureDiscoverItem(result, 'library');
   const alreadyWatched = isTVEpisodeLogged(item, seasonNumber, episodeNumber);
+  if(alreadyWatched){openConsumptionManager(item,'episode:'+seasonNumber+':'+episodeNumber);return;}
   const loggedNow = !alreadyWatched;
 
   if (alreadyWatched) {
@@ -14337,6 +14437,9 @@ async function markDiscoverSeasonWatched(key, seasonNumber) {
   const allWatched = aired.length > 0 && aired.every(ep => isTVEpisodeLogged(item, seasonNumber, ep.episode_number));
 
   if (allWatched) {
+    const repeat=repeatHistoryForItem(item.id).find(r=>r.kind==='episode-watched'&&Number(r.seasonNumber)===Number(seasonNumber)&&(r.rewatch||r.repeatLogged||r.explicitRepeat));
+    if(repeat){openConsumptionManager(item,repeatTargetKey(repeat));return;}
+    if(!confirm('Clear the original watched marks for this season? To log a rewatch, choose an episode instead.'))return;
     for (const episode of aired) removeTVEpisodeHistory(item, seasonNumber, episode.episode_number);
   } else {
     await maybeMarkEarlierTVSeasonsWatched(item, seasonNumber);
@@ -14355,6 +14458,7 @@ async function markDiscoverSeriesWatched(key, triggerButton = null) {
   if (!result || result.sourceType !== 'tv') return;
   const item = ensureDiscoverItem(result, 'library');
   const undoing = hasSeriesBulkCompletion(item);
+  if(undoing&&!confirm('Undo the original series completion? Individually logged rewatches will be kept.'))return;
 
   if (triggerButton) {
     triggerButton.disabled = true;
@@ -14367,6 +14471,7 @@ async function markDiscoverSeriesWatched(key, triggerButton = null) {
     // Reuse the provenance-aware bulk completion routine so undo removes only
     // episodes added by this bulk action and preserves episodes checked manually.
     await markWholeTVSeriesComplete(item, {
+      undoOriginal:undoing,
       onProgress: ({ phase, completed, total }) => {
         if (!triggerButton?.isConnected) return;
         if (phase === 'load') triggerButton.textContent = `Loading seasons ${completed}/${total}…`;
@@ -14395,7 +14500,7 @@ async function syncDiscoverTVProgress(item) {
   if (next) {
     item.progress = { ...item.progress, nextSeason: next.seasonNumber, nextEpisode: next.episodeNumber };
     item.completedAt = '';
-    state.history = state.history.filter(entry => !(entry.kind === 'series-watched' && entry.sourceItemId === item.id));
+    state.history = state.history.filter(entry => !(entry.kind === 'series-watched' && entry.sourceItemId === item.id && !entry.rewatch && !entry.repeatLogged && !entry.explicitRepeat));
     if (item.seriesCompletionToken) {
       const token = item.seriesCompletionToken;
       for (const entry of state.history) {
@@ -14430,7 +14535,7 @@ async function renderDiscoverMovieDetail(key) {
     })}
     <div class="discover-detail-actions">
       ${discoverQueueButtonsMarkup(result, key)}
-      <button class="secondary-button${completed ? ' is-complete' : ''}" type="button" data-discover-detail-complete="${escapeAttr(key)}">${completed ? '↶ Mark not watched' : '✓ Mark watched'}</button>
+      <button class="secondary-button${completed ? ' is-complete' : ''}" type="button" data-discover-detail-complete="${escapeAttr(key)}">${completed ? 'Log rewatch / history' : '✓ Mark watched'}</button>
     </div>
     ${discoverTVPersonalMetadataMarkup(findDiscoverItem(result), key)}
     <section class="detail-section streaming-detail"><h3>Streaming</h3><p>${escapeHtml(providerText)}</p>${availability.link ? `<a href="${escapeAttr(availability.link)}" target="_blank" rel="noopener">See availability ↗</a>` : ''}</section>
@@ -14627,7 +14732,7 @@ async function renderDiscoverBookDetail(key) {
     })}
     <div class="discover-detail-actions">
       ${discoverQueueButtonsMarkup(result, key)}
-      <button class="secondary-button${completed ? ' is-complete' : ''}" type="button" data-discover-detail-complete="${escapeAttr(key)}">${completed ? '↶ Mark unread' : '✓ Mark read'}</button>
+      <button class="secondary-button${completed ? ' is-complete' : ''}" type="button" data-discover-detail-complete="${escapeAttr(key)}">${completed ? 'Log reread / history' : '✓ Mark read'}</button>
     </div>
     ${discoverTVPersonalMetadataMarkup(existing, key)}
     ${info.categories?.length ? `<section class="detail-section"><h3>Categories</h3><p>${escapeHtml(info.categories.join(' · '))}</p></section>` : ''}`;
@@ -15206,11 +15311,10 @@ function resetCalendarRowSettings() {
 
 function getRecognizedTypes() {
   const types = new Map();
-  Object.keys(TYPE_LABELS).forEach(type => types.set(type, getTypeLabel(type)));
-  state.customTypes.forEach(entry => types.set(entry.type, entry.label));
-  state.items.filter(item => getQueueStatus(item) !== 'tbr').forEach(item => types.set(item.type, getItemTypeLabel(item)));
+  Object.keys(TYPE_LABELS).filter(type => ['movie','tv','book','music','food','workout'].includes(type)).forEach(type => types.set(type, getTypeLabel(type)));
+  state.items.filter(item => allowedItem(item) && getQueueStatus(item) !== 'tbr').forEach(item => types.set(item.type, getItemTypeLabel(item)));
   state.history.forEach(entry => {
-    if (entry.type) types.set(entry.type, entry.typeLabel || getTypeLabel(entry.type));
+    if (entry.type && allowedLog(entry, findItem(entry.sourceItemId))) types.set(entry.type, entry.typeLabel || getTypeLabel(entry.type));
   });
   return [...types.entries()]
     .map(([type, label]) => ({ type, label }))
@@ -15931,7 +16035,7 @@ function isCoreLibraryGroupKey(key) {
 
 function libraryAvailableTypeGroups() {
   const groups = new Map();
-  for (const item of state.items.filter(item => getQueueStatus(item) !== 'tbr')) {
+  for (const item of state.items.filter(item => allowedItem(item) && getQueueStatus(item) !== 'tbr')) {
     const key = libraryTypeGroupKey(item);
     if (!groups.has(key)) groups.set(key, getItemTypeLabel(item));
   }
@@ -16271,14 +16375,7 @@ function makeLibraryPoster(item) {
          ${personalRating > 0 ? `<span class="library-text-card-rating">★ ${escapeHtml(formatPersonalRating(personalRating))} / 5</span>` : ''}
          ${String(item.notes || '').trim() ? `<span class="library-text-card-notes">${escapeHtml(String(item.notes || '').trim())}</span>` : ''}
        </span>`;
-  const albumButton = document.createElement('button');
-  albumButton.type = 'button';
-  albumButton.className = 'library-card-album-button';
-  albumButton.dataset.libraryAddAlbum = item.id;
-  albumButton.textContent = '+ Collection';
-  albumButton.setAttribute('aria-label', `Add ${item.title} to album`);
-  albumButton.title = 'Add to collection';
-  shell.append(poster, albumButton);
+  shell.append(poster);
   const trackedDate = libraryFooterDate(item);
   if (trackedDate) {
     const tracked = document.createElement('span');
@@ -16296,6 +16393,7 @@ function renderLibrary() {
 
   const libraryQuery = normalizeSearchText(state.librarySearchQuery || els.librarySearch?.value || '');
   let filtered = state.items
+    .filter(allowedItem)
     .filter(item => getQueueStatus(item) !== 'tbr' || libraryDnfState(item) === 'paused' || isItemNotReleased(item))
     .filter(item => !(item.calendarQueueOnly === true && item.calendarTracked !== true))
     .filter(item => state.libraryView !== 'recommended' || item.recommended)
@@ -17820,6 +17918,7 @@ async function pushCloudState() {
     await persistCloudStateLocally(live);
     lastCloudUpdatedAt = saved.updated_at;
     lastCloudSnapshot = structuredClone(saved.state);
+    archiveReadyForUser = true;
     await saveLargeState(`profile:${syncUserId}`, { state: live, updatedAt: lastCloudUpdatedAt, baseState: lastCloudSnapshot });
     if (!cloudSyncQueued) localStorage.removeItem(`omni.pendingSync:${syncUserId}`);
     renderAll();
@@ -17854,12 +17953,13 @@ async function refreshCloudProfile() {
     if (error) throw error;
     // A local edit or account change while the request was running wins.
     if (currentUser?.id !== refreshUserId || queueCompletionsInFlight.size || localStorage.getItem(`omni.pendingSync:${refreshUserId}`)) return;
-    if (!data?.state || !data.updated_at || data.updated_at === lastCloudUpdatedAt) { setSyncStatus('Synced'); return; }
+    if (!data?.state || !data.updated_at || data.updated_at === lastCloudUpdatedAt) { archiveReadyForUser = true; scheduleAnnualArchive(); setSyncStatus('Synced'); return; }
 
     if (data.updated_at !== lastCloudUpdatedAt) {
       await persistCloudStateLocally(data.state);
       lastCloudUpdatedAt = data.updated_at;
       lastCloudSnapshot = structuredClone(data.state);
+      archiveReadyForUser = true;
       await saveLargeState(`profile:${refreshUserId}`, { state: buildCloudState(), updatedAt: lastCloudUpdatedAt });
       if (appStarted) {
         document.dispatchEvent(new CustomEvent('omni:release-watchlist', {detail:state.items}));
@@ -17874,6 +17974,7 @@ async function refreshCloudProfile() {
 }
 
 function clearLocalSyncedState() {
+  archiveReadyForUser = false;
   state.wrapped = {};
   [ITEMS_KEY, HISTORY_KEY, CUSTOM_TYPES_KEY, ALBUMS_KEY, TYPE_USAGE_KEY, PHOTO_UPLOAD_LOG_KEY, DISCOVER_PREFS_KEY, STICKER_PREFS_KEY, STREAK_PREFS_KEY, LIBRARY_PREFS_KEY].forEach(key => {
     localStorage.removeItem(key);
@@ -17987,7 +18088,7 @@ function addHistoryRecord(record) {
   }
   const repeatKey = historyRepeatIdentity(record);
   const priorRepeats = repeatKey ? state.history.filter(entry => historyRepeatIdentity(entry) === repeatKey).length : 0;
-  const isRepeat = record?.rewatch == null ? priorRepeats > 0 : Boolean(record.rewatch);
+  const isRepeat = record?.explicitRepeat===true || (record?.rewatch == null ? priorRepeats > 0 : Boolean(record.rewatch));
   const repeatIndex = repeatKey ? priorRepeats + 1 : 0;
   let subtitle = record?.subtitle || '';
   if (isRepeat) {
@@ -18002,6 +18103,7 @@ function addHistoryRecord(record) {
     ...(repeatKey ? { rewatch: isRepeat, repeatIndex } : {}),
     subtitle
   });
+  return state.history.at(-1);
 }
 
 function loadJSON(key, fallback) {
@@ -18270,6 +18372,7 @@ async function initializeSocialForUser() {
 }
 
 function scheduleSocialSnapshotPublish(delay = 900) {
+  if (!document.querySelector('#socialRoot')) return;
   if (!socialState.profile || !socialState.schemaReady || !supabase || !currentUser || localOnlyMode) return;
   clearTimeout(socialState.publishTimer);
   socialState.publishTimer = setTimeout(() => publishSocialSnapshot().catch(error => console.warn('[Social] snapshot publish failed:', error)), delay);
@@ -18628,7 +18731,6 @@ function setSocialTab(tabName) {
 }
 
 async function loadSocialPage() {
-  initSocialPage();
   if (!socialState.schemaReady) return;
   await Promise.allSettled([loadSocialFollowing(), loadBuddyWatches()]);
   renderSocialFeed();
@@ -20462,28 +20564,27 @@ async function saveBuddyWatchProgress(event) {
 
 // Library statistics and independent episode ratings.
 function itemRepeatSummaryText(item) {
-  const entries=state.history.filter(e=>e.sourceItemId===item.id && e.rewatch);
-  const type=getSourceType(item);
-  if(type==='tv')return `${entries.filter(e=>e.kind==='episode-watched').length} episode rewatches · ${entries.filter(e=>e.kind==='series-watched').length} full-show rewatches`;
-  return `${entries.length} ${type==='book'?'rereads':['movie','youtube'].includes(type)?'rewatches':'repeat logs'}`;
+  const entries=repeatHistoryForItem(item.id).filter(e=>e.rewatch),type=getSourceType(item);
+  if(type==='tv')return entries.length?entries.length+' rewatches':'';
+  if(type==='recipe'||type==='restaurant') {
+    const n=repeatHistoryForItem(item.id).filter(r=>r.kind===(type==='recipe'?'recipe-tried':'restaurant-visit')).length;
+    return n?n+' '+(type==='recipe'?'recipe logs':'visits'):'';
+  }
+  return entries.length?entries.length+' '+(type==='book'?'rereads':'rewatches'):'';
 }
 function appendLibraryRepeatSummary(item) {
-  if(!els.detailBody || !item)return;
-  let node=els.detailBody.querySelector('[data-item-repeat-summary]');
-  if(!node){node=document.createElement('p');node.className='item-repeat-summary';node.dataset.itemRepeatSummary=item.id;const hero=els.detailBody.querySelector('.detail-hero');if(hero)hero.insertAdjacentElement('afterend',node);else els.detailBody.append(node);}
-  node.textContent=itemRepeatSummaryText(item);
-  let controls = els.detailBody.querySelector('[data-rewatch-controls]');
-  if (controls) controls.remove();
-  const repeats = state.history.filter(entry=>entry.sourceItemId===item.id && entry.rewatch);
-  if (repeats.length) {
-    controls=document.createElement('details'); controls.dataset.rewatchControls=item.id; controls.className='rewatch-controls';
-    controls.innerHTML=`<summary>Manage rewatches / rereads</summary>${repeats.map(entry=>`<div class="rewatch-log-row"><span>${escapeHtml(entry.kind==='episode-watched'?`S${entry.seasonNumber} E${entry.episodeNumber}`:repeatConsumptionLabel(entry))}<small>${escapeHtml(entry.date?formatShortCalendarDate(entry.date):'No date')}</small></span><button class="quiet-button" type="button" data-remove-rewatch="${escapeAttr(entry.id)}">Remove duplicate</button></div>`).join('')}<p class="episode-rating-label">Removing a duplicate keeps the original watched/read record.</p>`;
-    node.insertAdjacentElement('afterend',controls);
-  }
+  if(!els.detailBody||!item)return;
+  const action=repeatButtonMarkup(item,'omni-repeat-primary'),summary=itemRepeatSummaryText(item);
+  els.detailBody.querySelector('[data-rewatch-controls]')?.remove();
+  els.detailBody.querySelector('[data-item-repeat-summary]')?.remove();
+  if(!action)return;
+  const block=document.createElement('div');block.className='omni-repeat-strip';block.dataset.itemRepeatSummary=item.id;
+  block.innerHTML=action+(summary?'<span class="omni-repeat-summary">'+escapeHtml(summary)+'</span>':'')+'<button type="button" class="quiet-button omni-repeat-history" data-open-repeat="'+escapeAttr(item.id)+'">History</button>';
+  const hero=els.detailBody.querySelector('.detail-hero');if(hero)hero.insertAdjacentElement('afterend',block);else els.detailBody.append(block);
 }
 function openStatsSummaryCategory(category) {
-  if(category==='library')return openStatsCatalogue('Library',state.items);
-  if(category==='rated')return openStatsCatalogue('Rated titles',state.items.filter(i=>Number(i.rating)>0).sort((a,b)=>Number(b.rating)-Number(a.rating)));
+  if(category==='library')return openStatsCatalogue('Library',state.items.filter(allowedItem));
+  if(category==='rated')return openStatsCatalogue('Rated titles',state.items.filter(i=>allowedItem(i)&&Number(i.rating)>0).sort((a,b)=>Number(b.rating)-Number(a.rating)));
   if(category==='hours'){
     const items=state.items.filter(i=>{
       const t=getSourceType(i),h=state.history.filter(e=>e.sourceItemId===i.id);
@@ -20495,7 +20596,7 @@ function openStatsSummaryCategory(category) {
     openStatsCatalogue('Watched titles',items);const note=document.createElement('p');note.className='episode-rating-label';note.textContent='Titles considered for watch hours. Missing runtime metadata contributes no minutes to the estimate.';$('#statsCatalogueGrid').prepend(note);return;
   }
   if(category!=='repeats')return;
-  const entries=state.history.filter(e=>e.rewatch).sort((a,b)=>String(b.date||b.createdAt||'').localeCompare(String(a.date||a.createdAt||'')));
+  const entries=state.history.filter(e=>e.rewatch&&allowedLog(e,findItem(e.sourceItemId))).sort((a,b)=>String(b.date||b.createdAt||'').localeCompare(String(a.date||a.createdAt||'')));
   const modal=ensureStatsRecentModal();$('#statsRecentTitle').textContent='Rewatches / rereads';$('#statsRecentCount').textContent=`${entries.length} repeat logs · TV episodes count individually`;
   const host=$('#statsRecentDays');host.innerHTML='';
   for(const e of entries){const item=findItem(e.sourceItemId),row=document.createElement('button');row.type='button';row.className='stats-repeat-row';if(item)row.dataset.detailsId=item.id;else row.dataset.recentHistoryEdit=e.id;
@@ -20544,26 +20645,397 @@ document.addEventListener('change',event=>{
   saveItems();saveHistory();
   document.querySelectorAll('[data-inline-episode-rating]').forEach(node=>{if(node.dataset.itemId===item.id&&Number(node.dataset.season)===season&&Number(node.dataset.episode)===episode)node.value=String(rating);});
 });
-let removedRewatchUndo=null;
-document.addEventListener('click',event=>{
-  const button=event.target.closest('[data-remove-rewatch]');
-  if(button){
-    const index=state.history.findIndex(entry=>entry.id===button.dataset.removeRewatch && entry.rewatch);if(index<0)return;
-    const entry=state.history[index],item=findItem(entry.sourceItemId);
-    removedRewatchUndo={entry:{...entry},index,itemId:item?.id,completedAt:item?.completedAt};
-    state.history.splice(index,1);
-    if(item && ['movie-watched','book-finished','series-watched','item-completed'].includes(entry.kind)){
-      const remaining=state.history.filter(row=>row.sourceItemId===item.id&&row.kind===entry.kind).sort((a,b)=>String(b.date||'').localeCompare(String(a.date||'')));
-      if(remaining.length && item.completedAt===entry.date)item.completedAt=remaining[0].date||item.completedAt;
+// Unified consumption history and recipe reuse.
+function repeatHistoryForItem(id){
+  if(repeatHistoryRef!==state.history||repeatHistoryLength!==state.history.length){
+    repeatHistoryRef=state.history;repeatHistoryLength=state.history.length;repeatHistoryIndex=new Map();
+    for(const r of state.history){if(!repeatHistoryIndex.has(r.sourceItemId))repeatHistoryIndex.set(r.sourceItemId,[]);repeatHistoryIndex.get(r.sourceItemId).push(r);}
+  }
+  return repeatHistoryIndex.get(id)||[];
+}
+function repeatTargetKey(row){
+  if(row?.kind==='episode-watched')return 'episode:'+Number(row.seasonNumber||0)+':'+Number(row.episodeNumber||0);
+  if(row?.kind==='youtube-completed')return 'video:'+row.videoId;
+  return row?.kind||'';
+}
+function repeatButtonMarkup(item,cls='',row=null){
+  if(!item||!allowedItem(item))return '';
+  const type=getSourceType(item),targets=repeatTargets(item,repeatHistoryForItem(item.id),type);
+  if(!targets.length)return '';
+  const label=type==='tv'?'Log episode rewatch':repeatVerb(type,targets.some(t=>t.prior));
+  return '<button type="button" class="omni-repeat-action '+escapeAttr(cls)+'" data-open-repeat="'+escapeAttr(item.id)+'"'+(row?' data-repeat-target="'+escapeAttr(repeatTargetKey(row))+'"':'')+' aria-label="'+escapeAttr(label+' — '+item.title)+'" title="'+escapeAttr(label)+'">'+repeatIcon+'<span>'+escapeHtml(label)+'</span></button>';
+}
+function ensureConsumptionModal(){
+  let modal=$('#omniConsumptionModal');if(modal)return modal;
+  modal=document.createElement('dialog');modal.id='omniConsumptionModal';modal.className='modal omni-consumption-modal';
+  modal.innerHTML='<button class="modal-x" type="button" data-close="omniConsumptionModal" aria-label="Close">×</button><div class="modal-heading"><h2 id="consumptionTitle"></h2><p id="consumptionHint" class="field-hint"></p></div><form class="item-form" id="consumptionForm"><label class="field" id="consumptionTargetField"><span>What did you log?</span><select id="consumptionTarget"></select></label><label class="field"><span>Date</span><input type="date" id="consumptionDate" required></label><details class="compact-inline-option"><summary>Note (optional)</summary><label class="field"><textarea id="consumptionNote" rows="2" placeholder="Add a note just for this date"></textarea></label></details><div class="omni-consumption-buttons"><button type="submit" class="primary-button" id="consumptionSave">Log again</button><button type="button" class="quiet-button" data-close="omniConsumptionModal">Done</button></div><p id="consumptionMessage" class="form-message" role="status" hidden></p></form><section class="omni-consumption-history"><h3>Logged dates</h3><div id="consumptionRows"></div></section>';
+  document.body.append(modal);
+  $('#consumptionTarget').addEventListener('change',refreshConsumptionRows);
+  $('#consumptionForm').addEventListener('submit',event=>{
+    event.preventDefault();
+    if(consumptionSaving||!consumptionContext)return;
+    const item=findItem(consumptionContext.itemId);if(!item)return;
+    const target=repeatTargets(item,repeatHistoryForItem(item.id),getSourceType(item)).find(t=>t.key===$('#consumptionTarget').value);
+    if(!target)return;
+    const date=$('#consumptionDate').value,notes=$('#consumptionNote').value.trim();
+    if(!validPastDate(date,todayString())){setConsumptionMessage('Choose today or an earlier date.',true);return;}
+    consumptionSaving=true;
+    try{
+      if(saveConsumptionLog(item,target,date,{notes:notes||undefined})){
+        $('#consumptionNote').value='';refreshConsumptionRows();
+        setConsumptionMessage('Saved for '+formatLongDate(date)+'.');
+      }
+    }finally{consumptionSaving=false;}
+  });
+  modal.addEventListener('close',()=>{if(consumptionUndo)placeConsumptionNotice();});
+  return modal;
+}
+function setConsumptionMessage(message,error=false){
+  const node=$('#consumptionMessage');if(!node)return;node.textContent=message;node.hidden=!message;node.style.color=error?'#9b2d1a':'';
+  if(message&&!error&&consumptionUndo){const btn=document.createElement('button');btn.type='button';btn.className='quiet-button omni-inline-undo';btn.dataset.undoConsumption='';btn.textContent='Undo';node.append(' ',btn);}
+}
+function openConsumptionManager(item,preferred=null,date=todayString()){
+  if(!item)return;
+  const targets=repeatTargets(item,repeatHistoryForItem(item.id),getSourceType(item));if(!targets.length)return;
+  const modal=ensureConsumptionModal();consumptionContext={itemId:item.id};
+  $('#consumptionTitle').textContent=item.title;
+  $('#consumptionHint').textContent=getSourceType(item)==='tv'?'Choose the individual episode you watched again.':'Add another dated log without changing your original activity or progress.';
+  const select=$('#consumptionTarget');select.innerHTML=targets.map(t=>'<option value="'+escapeAttr(t.key)+'">'+escapeHtml(t.label)+'</option>').join('');
+  if(preferred&&targets.some(t=>t.key===preferred))select.value=preferred;
+  $('#consumptionTargetField').hidden=targets.length===1;
+  $('#consumptionDate').max=todayString();$('#consumptionDate').value=validPastDate(date,todayString())?date:todayString();
+  $('#consumptionNote').value='';setConsumptionMessage('');
+  refreshConsumptionRows();showDialogAtTop(modal);if(consumptionUndo)placeConsumptionNotice();
+}
+function refreshConsumptionRows(){
+  const item=consumptionContext&&findItem(consumptionContext.itemId),host=$('#consumptionRows');if(!item||!host)return;
+  const type=getSourceType(item),targets=repeatTargets(item,repeatHistoryForItem(item.id),type);
+  const target=targets.find(t=>t.key===$('#consumptionTarget')?.value)||targets[0];
+  if(!target){host.innerHTML='<p class="empty-state">No prior logs.</p>';$('#consumptionSave').disabled=true;return;}
+  $('#consumptionSave').textContent=type==='tv'?'Log episode rewatch':repeatVerb(type,target.prior);$('#consumptionSave').disabled=false;
+  const rows=repeatHistoryForItem(item.id).filter(r=>matchesRepeatTarget(r,item.id,target)).sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))||String(b.createdAt||'').localeCompare(String(a.createdAt||'')));
+  const canRemove=r=>r.rewatch||r.repeatLogged||r.explicitRepeat||['recipe-tried','restaurant-visit'].includes(r.kind);
+  let html=rows.map(r=>'<div class="omni-consumption-row"><div><strong>'+escapeHtml(r.date?formatLongDate(r.date):'Undated')+'</strong><small>'+escapeHtml(r.rewatch?repeatConsumptionLabel(r):r.repeatLogged?'Logged again':'Logged')+'</small></div>'+(canRemove(r)?'<button class="quiet-button omni-repeat-remove" type="button" data-remove-repeat-entry="'+escapeAttr(r.id)+'">Remove log</button>':'<button class="quiet-button" type="button" data-edit-consumption-original="'+escapeAttr(r.id)+'">Edit original</button>')+'</div>').join('');
+  if(!html&&item.date&&!['episode-watched','youtube-completed','series-watched','book-finished'].includes(target.kind))html='<p class="detail-meta">Original date: '+escapeHtml(formatLongDate(item.date))+'</p>';
+  host.innerHTML=html||'<p class="empty-state">No dated logs for this selection yet.</p>';
+  if(canUndoOriginalConsumption(item,target,rows))host.insertAdjacentHTML('beforeend','<button type="button" class="quiet-button omni-original-unmark" data-undo-original-consumption>Undo original completion</button>');
+
+}
+function canUndoOriginalConsumption(item,target,rows){
+  if(rows.some(r=>r.repeatLogged||r.rewatch||r.explicitRepeat)||rows.length>1)return false;
+  if(target.kind==='episode-watched')return isTVEpisodeLogged(item,target.seasonNumber,target.episodeNumber);
+  if(target.kind==='youtube-completed')return isYouTubeVideoLogged(item,target.videoId);
+  if(target.kind==='book-finished')return Boolean(item.completedAt);
+  return false;
+}
+async function undoOriginalConsumption(){
+  const item=consumptionContext&&findItem(consumptionContext.itemId);if(!item)return;
+  const target=repeatTargets(item,repeatHistoryForItem(item.id),getSourceType(item)).find(t=>t.key===$('#consumptionTarget').value);
+  if(!target||!canUndoOriginalConsumption(item,target,repeatHistoryForItem(item.id).filter(r=>matchesRepeatTarget(r,item.id,target))))return;
+  if(!confirm('Undo the original completion? This changes its watched or finished status.'))return;
+  $('#omniConsumptionModal')?.close();
+  try{
+    if(target.kind==='episode-watched')await toggleSpecificTVEpisode(item,target.seasonNumber,target.episodeNumber,{undoOriginal:true});
+    else if(target.kind==='youtube-completed')await toggleSpecificYouTubeVideo(item,target.videoId,{undoOriginal:true});
+    else if(target.kind==='book-finished')await markWholeBookComplete(item,{undoOriginal:true});
+  }catch(error){showActionFeedback(error.message||'Could not undo original completion.');}
+}
+function refreshAfterConsumption(itemId){
+  annotateRepeatedHistoryRecords();saveHistory();saveItems();renderAll();
+  if(els.detailModal?.open&&state.openDetailId===itemId&&els.detailBody?.querySelector('.detail-hero')){const item=findItem(itemId);if(item)appendLibraryRepeatSummary(item);}
+  if($('#omniConsumptionModal')?.open&&consumptionContext?.itemId===itemId)refreshConsumptionRows();
+}
+function saveConsumptionLog(item,target,date,overrides={}){
+  if(!validPastDate(date,todayString()))return false;
+  const type=getSourceType(item);if(type==='tv'&&target.kind!=='episode-watched')return false;
+  const own=repeatHistoryForItem(item.id),matching=own.filter(r=>matchesRepeatTarget(r,item.id,target));
+  const legacySameDate=!matching.length&&item.date===date&&target.prior&&['movie-watched','restaurant-visit','recipe-tried','item-completed'].includes(target.kind);
+  if((matching.some(r=>r.date===date)||legacySameDate)&&!confirm('A log already exists on this date. Add another separate entry anyway?'))return false;
+  // A same-day repeat of a legacy dated item needs a first row; suppress the
+  // duplicate legacy calendar sticker while that baseline exists.
+  if(legacySameDate){
+    addHistoryRecord({...makeRepeatRecord(item,{...target,prior:false},date,own,type,{notes:item.notes||''}),repeatLogged:false,explicitRepeat:false,rewatch:false,legacyRepeatBaseline:true});
+  }
+  const entry=addHistoryRecord(makeRepeatRecord(item,target,date,repeatHistoryForItem(item.id),type,overrides));
+  consumptionUndo={kind:'added',id:entry.id,itemId:item.id,message:repeatVerb(type,target.prior).replace(/^Log /,'')+' saved'};
+  refreshAfterConsumption(item.id);showConsumptionNotice('Logged '+item.title+' · '+formatShortCalendarDate(date));return true;
+}
+async function logExistingTVSelection(item,date){
+  if(consumptionSaving)return;
+  if(!validPastDate(date,todayString())){showFormMessage('Choose today or an earlier date.',true);return;}
+  const own=repeatHistoryForItem(item.id);
+  const selected=selectedTVEpisodeTargets(item,own,state.tvDraftWatched).map(target=>({target,episode:findTVDraftEpisode(target.seasonNumber,target.episodeNumber)})).filter(({episode})=>episode&&isEpisodeAvailable(episode));
+  if(!selected.length){showFormMessage('Select at least one aired episode to log.',true);return;}
+  if(selected.some(({target})=>own.some(r=>matchesRepeatTarget(r,item.id,target)&&r.date===date))&&!confirm('An episode is already logged on this date. Add separate entries anyway?'))return;
+  consumptionSaving=true;
+  try{
+    const ids=[],needsTVRecalc=selected.some(({target})=>!target.prior);
+    for(const {target,episode} of selected){
+      const record=target.prior
+        ?makeRepeatRecord(item,target,date,own,'tv',{notes:els.itemNote?.value?.trim()||undefined})
+        :{...tvHistoryRecord(item,episode,target.seasonNumber,target.episodeNumber),date,showOnCalendar:true,imported:false};
+      ids.push(addHistoryRecord(record).id);
     }
-    annotateRepeatedHistoryRecords();saveHistory();saveItems();renderAll();if(item)appendLibraryRepeatSummary(item);
-    let notice=document.querySelector('#rewatchUndoNotice');
-    if(!notice){notice=document.createElement('div');notice.id='rewatchUndoNotice';notice.className='rewatch-undo-notice';notice.setAttribute('role','status');const anchor=els.detailModal?.open ? els.detailBody.querySelector('[data-item-repeat-summary]') : null;if(anchor)anchor.insertAdjacentElement('afterend',notice);else document.body.append(notice);}
-    notice.innerHTML='<span>Duplicate removed</span><button type="button" class="quiet-button" data-undo-rewatch>Undo</button>';
-    return;
+    consumptionUndo={kind:'added-batch',ids,itemId:item.id,needsTVRecalc};
+    if(needsTVRecalc){
+      try{await recalculateTVProgress(item);}catch(error){console.warn('TV progress will refresh later:',error);}
+    }
+    refreshAfterConsumption(item.id);
+    els.itemModal.close();
+    showConsumptionNotice('Logged '+selected.length+' episode'+(selected.length===1?'':'s')+' · '+formatShortCalendarDate(date));
+  }finally{consumptionSaving=false;}
+}
+function removeConsumptionLog(id){
+  const record=state.history.find(r=>r.id===id);if(!record)return;
+  if(!(record.rewatch||record.repeatLogged||record.explicitRepeat||['recipe-tried','restaurant-visit'].includes(record.kind)))return;
+  const removal=removeExactLog(state.history,id);if(!removal)return;
+  const item=findItem(record.sourceItemId);
+  consumptionUndo={kind:'removed',removal:{entry:{...removal.entry},index:removal.index},itemId:record.sourceItemId,message:'Log removed'};
+  state.history=removal.history;
+  // Older releases sometimes moved completedAt to the repeat date. Only repair
+  // that legacy case; never reset progress or the original completed state.
+  if(item&&!record.repeatLogged&&['movie-watched','book-finished','series-watched','item-completed'].includes(record.kind)&&item.completedAt===record.date){
+    const previous=state.history.filter(r=>r.sourceItemId===item.id&&r.kind===record.kind&&r.date).sort((a,b)=>b.date.localeCompare(a.date))[0];
+    if(previous){consumptionUndo.oldCompletedAt=item.completedAt;consumptionUndo.newCompletedAt=previous.date;item.completedAt=previous.date;}
   }
-  if(event.target.closest('[data-undo-rewatch]') && removedRewatchUndo){
-    const saved=removedRewatchUndo;state.history.splice(Math.min(saved.index,state.history.length),0,saved.entry);const item=findItem(saved.itemId);if(item)item.completedAt=saved.completedAt;
-    annotateRepeatedHistoryRecords();saveHistory();saveItems();renderAll();if(item)appendLibraryRepeatSummary(item);removedRewatchUndo=null;document.querySelector('#rewatchUndoNotice')?.remove();
+  refreshAfterConsumption(record.sourceItemId);if($('#omniConsumptionModal')?.open)setConsumptionMessage('Log removed.');showConsumptionNotice('Removed '+(item?.title||record.title)+' · '+(record.date?formatShortCalendarDate(record.date):'undated log'));
+}
+async function undoConsumptionLog(){
+  const action=consumptionUndo;if(!action||consumptionSaving)return;
+  consumptionUndo=null;$('#omniConsumptionNotice')?.remove();
+  consumptionSaving=true;
+  try {
+  const item=findItem(action.itemId);
+  if(action.kind==='added'){
+    const removed=removeExactLog(state.history,action.id);if(removed)state.history=removed.history;
+  }else if(action.kind==='added-batch'){
+    const ids=new Set(action.ids);state.history=state.history.filter(r=>!ids.has(r.id));
+    if(item&&action.needsTVRecalc){try{await recalculateTVProgress(item);}catch(error){console.warn('TV progress will refresh later:',error);}}
+  }else{
+    state.history=restoreExactLog(state.history,action.removal);
+    if(item&&action.oldCompletedAt!==undefined&&item.completedAt===action.newCompletedAt)item.completedAt=action.oldCompletedAt;
   }
+  refreshAfterConsumption(action.itemId);setConsumptionMessage('Undone.');showActionFeedback('Undone');
+  }finally{consumptionSaving=false;}
+}
+function placeConsumptionNotice(){
+  const notice=$('#omniConsumptionNotice');if(!notice||!consumptionUndo)return;
+  const active=document.querySelectorAll('dialog[open]');
+  const parent=active[active.length-1]||document.body;
+  if(notice.parentNode!==parent)parent.append(notice);
+}
+function showConsumptionNotice(message){
+  let notice=$('#omniConsumptionNotice');if(!notice){notice=document.createElement('div');notice.id='omniConsumptionNotice';notice.className='omni-consumption-notice';notice.setAttribute('role','status');document.body.append(notice);}
+  notice.innerHTML='<span>'+escapeHtml(message)+'</span><button type="button" class="quiet-button" data-undo-consumption>Undo</button><button type="button" class="quiet-button omni-consumption-dismiss" data-dismiss-consumption aria-label="Dismiss">×</button>';
+  placeConsumptionNotice();clearTimeout(consumptionToastTimer);
+  consumptionToastTimer=setTimeout(()=>notice.remove(),20000);
+}
+document.addEventListener('click',event=>{
+  const button=event.target.closest('[data-open-repeat]');
+  if(button){const item=findItem(button.dataset.openRepeat);if(item)openConsumptionManager(item,button.dataset.repeatTarget||null);return;}
+  const remove=event.target.closest('[data-remove-repeat-entry]');
+  if(remove){if(remove.hasAttribute('data-diary-repeat-remove'))els.detailModal?.close();removeConsumptionLog(remove.dataset.removeRepeatEntry);return;}
+  const edit=event.target.closest('[data-edit-consumption-original]');
+  if(edit){$('#omniConsumptionModal')?.close();openHistoryEdit(edit.dataset.editConsumptionOriginal);return;}
+  if(event.target.closest('[data-undo-original-consumption]')){void undoOriginalConsumption();return;}
+  if(event.target.closest('[data-undo-consumption]')){void undoConsumptionLog();return;}
+  if(event.target.closest('[data-dismiss-consumption]'))$('#omniConsumptionNotice')?.remove();
 });
+
+// Recipe autocomplete is local to the user's existing Library. Selecting a recipe
+// pre-fills the form, but saving the repeat never edits or duplicates its resources.
+function ensureRecipeReusePanel(){
+  if(!els.manualTitle)return null;
+  let panel=$('#omniRecipeReusePanel');
+  if(!panel){panel=document.createElement('div');panel.id='omniRecipeReusePanel';panel.className='omni-recipe-reuse-panel';panel.hidden=true;els.manualTitle.closest('label')?.insertAdjacentElement('afterend',panel);}
+  return panel;
+}
+function recipeFormButtons(active){
+  const log=els.itemForm?.querySelector('[data-item-submit-action="log"]'),save=els.itemForm?.querySelector('button.primary-button[type="submit"]');
+  if(log){log.hidden=active;}
+  if(save){save.textContent=active?'Log recipe':'Save';}
+  els.itemForm?.classList.toggle('omni-recipe-reuse-mode',active);
+}
+function clearRecipeReuse(restore=true){
+  if(recipeReuseDraft&&restore){
+    for(const [field,value] of Object.entries(recipeReuseDraft.before.values)){
+      if(els[field])els[field].value=value;
+    }
+    state.attachmentDraft=recipeReuseDraft.before.attachments;
+    if(els.itemRecommended)els.itemRecommended.checked=recipeReuseDraft.before.recommended;
+    setRating(recipeReuseDraft.before.rating);syncItemRecommendHeart();renderAttachmentEditor();syncItemOptionalDisclosures();
+  }
+  recipeReuseDraft=null;recipeFormButtons(false);
+  const panel=$('#omniRecipeReusePanel');if(panel){panel.hidden=true;panel.innerHTML='';}
+}
+function recipeReuseItems(){return state.items.filter(item=>getSourceType(item)==='recipe');}
+function selectRecipeReuse(item,replaceTitle=true){
+  if(!item||getSourceType(item)!=='recipe'||els.editingId?.value)return;
+  if(recipeReuseDraft?.id===item.id){if(replaceTitle)els.manualTitle.value=item.title;renderRecipeReusePanel(item);return;}
+  clearRecipeReuse(true);
+  const fields=['provider','providerId','providerImage','providerSubtitle','itemNote','itemComment','itemPeople'];
+  const before={values:Object.fromEntries(fields.filter(key=>els[key]).map(key=>[key,els[key].value])),attachments:state.attachmentDraft,recommended:Boolean(els.itemRecommended?.checked),rating:Number(els.itemRating?.value||0)};
+  recipeReuseDraft={id:item.id,before};
+  if(replaceTitle)els.manualTitle.value=item.title;
+  els.provider.value=item.provider||'manual';els.providerId.value=item.providerId||'';els.providerImage.value=item.image||'';els.providerSubtitle.value=item.subtitle||'';
+  els.itemNote.value=item.notes||'';if(els.itemComment)els.itemComment.value=item.comment||'';
+  if(els.itemPeople)els.itemPeople.value=getItemPeople(item).join(', ');
+  if(els.itemRecommended)els.itemRecommended.checked=Boolean(item.recommended);
+  syncItemRecommendHeart();setRating(Number(item.rating||0));
+  state.attachmentDraft={existingFiles:(item.attachments||[]).map(file=>({...file})),newFiles:[],removedFileIds:new Set(),links:(item.links||[]).map(link=>({...link}))};
+  if(!els.itemDate.value)els.itemDate.value=todayString();
+  recipeFormButtons(true);renderAttachmentEditor();syncItemOptionalDisclosures();renderRecipeReusePanel(item);
+}
+function renderRecipeReusePanel(item){
+  const panel=ensureRecipeReusePanel();if(!panel)return;
+  const links=(item.links||[]).map(link=>{
+    let url='';try{const parsed=new URL(link.url);if(['https:','http:'].includes(parsed.protocol))url=parsed.href;}catch{}
+    return url?'<a href="'+escapeAttr(url)+'" target="_blank" rel="noopener noreferrer">'+escapeHtml(link.label||domainLabel(url))+'</a>':'';
+  }).filter(Boolean);
+  panel.hidden=false;
+  panel.innerHTML='<div class="omni-recipe-match"><div><strong>Using saved recipe</strong><span>'+escapeHtml(item.title)+'</span></div><button type="button" class="quiet-button" data-recipe-change>Change</button></div><p>Choose a new date. Your saved recipe, links and attachments stay unchanged.</p>'+(links.length?'<div class="omni-recipe-links">'+links.join('')+'</div>':'')+(item.attachments?.length?'<p>'+item.attachments.length+' saved '+(item.attachments.length===1?'attachment':'attachments')+'</p>':'');
+}
+function syncRecipeReuse(){
+  if(!els.manualTitle||!els.itemForm)return;
+  if(els.editingId?.value||selectedFormSourceType()!=='recipe'){clearRecipeReuse(true);return;}
+  const panel=ensureRecipeReusePanel();if(!panel)return;
+  const query=els.manualTitle.value.trim(),matches=recipeMatches(recipeReuseItems(),query),exact=matches.filter(m=>m.exact);
+  if(recipeReuseDraft&&exact.some(m=>m.item.id===recipeReuseDraft.id)){const item=findItem(recipeReuseDraft.id);if(item){renderRecipeReusePanel(item);return;}}
+  if(recipeReuseDraft)clearRecipeReuse(true);
+  if(exact.length===1){selectRecipeReuse(exact[0].item,false);return;}
+  panel.hidden=!matches.length;
+  panel.innerHTML=matches.length?'<p class="omni-recipe-suggestion-label">Saved recipes</p><div class="omni-recipe-suggestions">'+matches.slice(0,6).map(({item})=>'<button type="button" data-recipe-reuse="'+escapeAttr(item.id)+'"><strong>'+escapeHtml(item.title)+'</strong><span>'+escapeHtml([item.links?.length?item.links.length+' links':'',item.attachments?.length?item.attachments.length+' attachments':''].filter(Boolean).join(' · ')||'Saved in Library')+'</span></button>').join('')+'</div>':'';
+}
+function trySaveReusedRecipe(){
+  const exact=recipeMatches(recipeReuseItems(),els.manualTitle.value).filter(m=>m.exact);
+  if(recipeReuseDraft&&!exact.some(m=>m.item.id===recipeReuseDraft.id))clearRecipeReuse(true);
+  if(!recipeReuseDraft&&exact.length===1)selectRecipeReuse(exact[0].item,false);
+  if(!recipeReuseDraft&&exact.length>1){showFormMessage('Choose which saved recipe you want to log.',true);return true;}
+  if(!recipeReuseDraft)return false;
+  const item=findItem(recipeReuseDraft.id);
+  if(!item||getSourceType(item)!=='recipe'){clearRecipeReuse(true);showFormMessage('That saved recipe is no longer available. Please select it again.',true);return true;}
+  const date=els.itemDate.value;
+  if(!validPastDate(date,todayString())){showFormMessage('Choose today or an earlier cooking date.',true);return true;}
+  const target=repeatTargets(item,repeatHistoryForItem(item.id),'recipe')[0];
+  if(!target)return true;
+  if(consumptionSaving)return true;
+  consumptionSaving=true;
+  try{
+    const logged=saveConsumptionLog(item,target,date,{notes:els.itemNote.value.trim(),comment:els.itemComment?.value?.trim()||'',people:parseItemPeople(els.itemPeople?.value||''),rating:Number(els.itemRating.value||0)});
+    if(logged){els.itemModal.close();clearRecipeReuse(false);placeConsumptionNotice();}
+  }finally{consumptionSaving=false;}
+  return true;
+}
+document.addEventListener('click',event=>{
+  const match=event.target.closest('[data-recipe-reuse]');
+  if(match){const item=findItem(match.dataset.recipeReuse);if(item)selectRecipeReuse(item,true);return;}
+  if(event.target.closest('[data-recipe-change]')){clearRecipeReuse(true);els.manualTitle.value='';els.manualTitle.focus();}
+});
+
+// Daily picks: reuse the app's existing catalogue cards/providers and original
+// Library, date/history, queue, and cloud persistence. The cache is date/category scoped.
+let dailyRequest = 0;
+let dailyPending = new Map();
+function persistDailyPrefs(prefs) {
+  state.discoverPrefs = prefs;
+  safeLocalSet(DISCOVER_PREFS_KEY, prefs);
+  scheduleCloudSync();
+}
+function dailyPickActions(r,key) {
+  const vote=state.discoverPrefs.dailyVotes?.[dailyIdentity(r)]?.value || 0;
+  const item=findDiscoverItem(r);
+  const svg=(down=false)=>'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"'+(down?' style="transform:rotate(180deg)"':'')+'><path d="M7 10v11H3V10h4Zm2 0 4-7c2 0 3 1 2 4l-1 3h5c2 0 2.5 1 2 3l-2 6c-.3 1-1 2-2 2H9Z"/></svg>';
+  return '<button type="button" class="secondary-button'+(vote===1?' is-selected':'')+'" data-daily-vote="1" data-daily-key="'+escapeAttr(key)+'" aria-pressed="'+(vote===1)+'" title="Like" aria-label="Like">'+svg()+'</button>'+
+    '<button type="button" class="secondary-button'+(vote===-1?' is-selected':'')+'" data-daily-vote="-1" data-daily-key="'+escapeAttr(key)+'" aria-pressed="'+(vote===-1)+'" title="Dislike" aria-label="Dislike">'+svg(true)+'</button>'+
+    '<button type="button" class="discover-add-button" data-daily-save="true" data-daily-key="'+escapeAttr(key)+'">'+(item?(r.dailyItemId?'Use recipe':getQueueStatus(item)==='tbr'?'Saved':'In library'):'+ TBR')+'</button>';
+}
+function handleDailyPickAction(button) {
+  const r=state.discoverResults.get(button.dataset.dailyKey);
+  if(!r)return;
+  if(button.hasAttribute('data-daily-vote')) {
+    persistDailyPrefs(dailyVote(state.discoverPrefs,r,Number(button.dataset.dailyVote),todayString()));
+    renderDailyPicks();return;
+  }
+  if(r.dailyItemId) {openItemModal(r.dailyItemId);return;}
+  if(!findDiscoverItem(r)) {
+    const saved=ensureDiscoverItem(r,'tbr');
+    setItemQueueStatus(saved,'tbr');
+    // Saving a future concert must not become a diary entry before attendance.
+    if(r.sourceType==='concert'){saved.queueCalendarScheduled=true;saved.calendarTracked=false; saved.date='';}
+    saveItems();
+  }
+  persistDailyPrefs(state.discoverPrefs.dailyVotes?.[dailyIdentity(r)]?.value!==1?dailyVote(state.discoverPrefs,r,1,todayString()):state.discoverPrefs);
+  renderDailyPicks();
+}
+async function dailyPool(type,date) {
+  const batch=1+Math.floor(Date.parse(date+'T00:00:00Z')/86400000)%12;
+  const settings=state.settings, own=state.items.filter(allowedItem);
+  const expand = async tasks => (await Promise.allSettled(tasks)).flatMap(x=>x.status==='fulfilled'?(Array.isArray(x.value)?x.value:x.value?.results||[]):[]);
+  if(type==='recipe') return own.filter(i=>i.sourceType==='recipe'||(i.type==='food'&&String(i.subcategory).toLowerCase()==='recipe')).map(i=>({...i,sourceType:'recipe',providerId:i.id,dailyItemId:i.id}));
+  if(type==='movie'||type==='tv') {
+    const seeds=discoverForYouSeeds(type,batch,4);
+    return expand([TrackerAPI.getTMDBDiscover(type,batch,settings,{sortBy:'popularity.desc',minVotes:25}),TrackerAPI.getTrending(type,settings),...seeds.map(seed=>TrackerAPI.getTMDBRecommendations(type,seed.providerId,settings,1).then(results=>results.map(r=>({...r,_discoverBoost:8,_discoverRelatedLibraryItems:[discoverRelationEvidence(seed)]}))))]);
+  }
+  if(type==='book') {
+    const authors=getReadAuthors();
+    const queries=[TrackerAPI.getBookFeed((batch-1)*10,settings,{query:chooseDiscoverBookPlan([],batch).query,maxResults:25})];
+    if(authors.length)queries.push(TrackerAPI.getBooksByAuthor(authors[(batch-1)%authors.length],settings));
+    return expand(queries);
+  }
+  if(type==='restaurant') return collectRestaurantDiscoverCandidates(batch,'for-you');
+  if(type==='concert') {
+    const rows=await expand([getNearbyTicketmasterConcerts({includeInferred:true,artistLimit:8}),TrackerAPI.searchCatalogue('', 'concert', settings),fetchTicketmasterEventsForPreferences('',{page:0,size:50,skipPrioritySearch:true})]);
+    return rows.filter(r=>r.sourceType==='concert'||ticketmasterDiscoverSourceType(r)==='concert').map(r=>({...r,sourceType:'concert'}));
+  }
+  if(type==='youtube') {
+    const queries=['strength training','pilates','mobility stretch','full body workout','low impact workout','yoga'];
+    const query=queries[(batch-1)%queries.length];
+    return expand([TrackerAPI.searchYouTubeVideos(query,settings,{maxResults:12}),TrackerAPI.searchYouTubeVideos(query+' playlist',settings,{maxResults:12,playlist:true})]);
+  }
+  const artists=[...new Set([...explicitLikedArtistItems().map(i=>i.title),...inferredMusicArtistNames()].map(x=>typeof x==='string'?x:x?.name).filter(Boolean))];
+  const fallback=['indie pop','alternative','jazz','classic rock','soul','indie rock'];
+  const term=artists.length?artists[(batch-1)%artists.length]:fallback[(batch-1)%fallback.length];
+  return expand([TrackerAPI.searchCatalogue(term,type,settings),TrackerAPI.searchCatalogue(fallback[(batch-1)%fallback.length],type,settings)]);
+}
+async function renderDailyPicks(force=false) {
+  const select=$('#dailyCategory'),container=els.discoverFeed;
+  const owner=currentUser?.id || 'local';
+  if(!select||!container||state.discoverMode!=='for-you')return;
+  const type=select.value,date=todayString(),key=dailyDayKey(date,type),request=++dailyRequest;
+  const pendingKey=owner+'|'+key;
+  container.classList.remove('is-period-grouped');
+  if(els.discoverFeedMessage)els.discoverFeedMessage.textContent='Five is the maximum, not an obligation. Come back tomorrow for new picks.';
+  const valid=()=>request===dailyRequest&&state.discoverMode==='for-you'&&select.value===type&&(currentUser?.id||'local')===owner;
+  let picked=null;
+  try {picked=JSON.parse(state.discoverPrefs.dailyBatches?.[key]||'null');}catch{}
+  if(!Array.isArray(picked)||(!picked.length&&force)){
+    els.discoverStatus.hidden=false;
+    els.discoverStatus.textContent='Finding today’s picks…';
+    container.innerHTML='';
+    try {
+      let task=dailyPending.get(pendingKey);
+      if(!task){
+        task=(async()=>{
+          const list=await dailyPool(type,date);
+          const candidates=list.map(r=>({...r,sourceType:type,dailyTags:[...discoverCandidateGenreNames({...r,sourceType:type}),...(r.dailyTags||[])]}));
+          // Reuse the original affinity ranking and add explicit voting feedback.
+          const scored=candidates.map(r=>({...r,_discoverScore:Number(r._discoverBoost||0)+discoverGenreAffinity(r,{[type]:discoverTasteProfile(type)})+Number(r.rating||0)/10}));
+          const result=chooseDaily(scored,state.discoverPrefs,date,type,r=>Boolean(findDiscoverItem(r))).map(r=>{const {_discoverRelatedLibraryItems,...rest}=r; return rest;});
+          const old=state.discoverPrefs.dailyBatches||{};
+          const batches=Object.fromEntries(Object.entries(old).filter(([k])=>k.slice(0,10)>=addDaysToDateString(date,-14)));
+          batches[key]=JSON.stringify(result);
+          if ((currentUser?.id || 'local') === owner) persistDailyPrefs({...state.discoverPrefs,dailyBatches:batches});
+          return result;
+        })().finally(()=>dailyPending.delete(pendingKey));dailyPending.set(pendingKey,task);
+      }
+      picked=await task;
+    }catch(error){
+      if(valid()){els.discoverStatus.hidden=false;els.discoverStatus.textContent='Could not load picks: '+error.message;}
+      return;
+    }
+  }
+  if(!valid())return;
+  els.discoverStatus.hidden=Boolean(picked.length);
+  els.discoverStatus.textContent=type==='recipe'?'Add personal recipes to your Library to get ideas here.':'No matching catalogue results are available today. Check your settings or try Refresh.';
+  container.innerHTML=picked.map(result=>discoverCardMarkup(result,rememberDiscoverResult(result,type),type)).join('');
+}

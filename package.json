@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "node apply-web-fix.mjs && vite build",
     "preview": "vite preview",
-    "test": "node tests/cloud-merge.mjs && node tests/social.cjs && node tests/wrapped.mjs && node tests/wrapped-ui.mjs"
+    "test": "node tests/cloud-merge.mjs && node tests/wrapped.mjs && node tests/wrapped-ui.mjs && node tests/annual-recap.mjs && node tests/diary-wrapped.mjs && node --test tests/daily-picks.test.mjs tests/preview.test.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.0"

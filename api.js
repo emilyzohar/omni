@@ -742,7 +742,7 @@ export const TrackerAPI = (() => {
     const params = new URLSearchParams({
       part: 'snippet',
       q,
-      type: 'video',
+      type: options.playlist ? 'playlist' : 'video',
       maxResults: String(maxResults),
       safeSearch: 'moderate',
       key
@@ -750,10 +750,11 @@ export const TrackerAPI = (() => {
     const data = await fetchJson(`${YOUTUBE_ROOT}/search?${params.toString()}`);
     return (data.items || []).map(entry => {
       const snippet = entry.snippet || {};
-      const videoId = entry.id?.videoId || '';
+      const videoId = options.playlist ? (entry.id?.playlistId || '') : (entry.id?.videoId || '');
       if (!videoId) return null;
       return {
         sourceType: 'youtube',
+        youtubePlaylist: Boolean(options.playlist),
         provider: 'youtube',
         providerId: videoId,
         title: snippet.title || 'Untitled video',

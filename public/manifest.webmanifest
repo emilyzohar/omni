@@ -1,9 +1,9 @@
 {
   "name": "Omni \u2014 your tracker",
   "short_name": "Omni",
-  "id": "/omni/",
-  "start_url": "/omni/index.html",
-  "scope": "/omni/",
+  "id": "./",
+  "start_url": "./index.html",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#f4f4f5",
   "theme_color": "#8b99ca",

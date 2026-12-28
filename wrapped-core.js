@@ -28,6 +28,7 @@ function source(item={}, record={}) {
   if(s==='food' && ['restaurant','recipe'].includes(sub)) return sub;
   if(s==='game' && ['board game','video game'].includes(sub)) return sub.replace(' ','-');
   if(s==='music' && ['artist','song','concert'].includes(sub)) return sub;
+  if(s==='event' && sub==='concert') return 'concert';
   if(record.kind==='youtube-completed' || record.provider==='youtube' || item.provider==='youtube') return 'youtube';
   return s||'other';
 }
@@ -144,6 +145,7 @@ export function buildYearWrap({items=[],history=[],year,today=localToday()}) {
     const id=text(item.id);
     const periods=list(item.progress?.readingPeriods);
     if(type==='book') {
+      if(!periods.length && ['tbr','upnext'].includes(item.queueStatus) && item.calendarTracked!==true && !day(item.completedAt))continue;
       const reading=periods.length?periods:(day(item.date)?[{startDate:item.date,endDate:item.completedAt||''}]:[]);
       for(const p of reading) {
         const a=day(p.startDate),end=day(p.endDate);
@@ -262,4 +264,130 @@ export function quizProgress(quiz) {
     top.splice(low,0,c);if(top.length>5)top.pop();cursor++;
   }
   return {done:true,top,cursor,total:pool.length,used,pair:[]};
+}
+
+// The live annual recap opens for the last fourteen calendar days.
+export function wrappedYears({items=[],history=[],saved={},today=localToday()}={}) {
+  const year=Number(today.slice(0,4));
+  return [...new Set([...availableYears(items,history,today),...Object.keys(saved).map(Number)])]
+    .filter(y=>Number.isInteger(y)&&y>=1000&&(y<year||y===year&&today>=year+'-12-18')).sort((a,b)=>b-a);
+}
+export function readArchive(value,year) {
+  try { const w=typeof value==='string'?JSON.parse(value):value;return w?.version===WRAP_VERSION&&w.year===year?w:null; }
+  catch {return null;}
+}
+// Archived years are frozen; Dec 31 is provisional until the calendar year closes.
+// Catch up on the next launch if the app was closed. Preserve existing historical snapshots.
+export function annualArchivePlan({items=[],history=[],saved={},today=localToday()}={}) {
+  const current=Number(today.slice(0,4)),result=[];
+  for(const year of wrappedYears({items,history,saved,today})) {
+    const end=year+'-12-31';
+    if(today<end)continue;
+    const old=readArchive(saved[year]?.archive,year);
+    if(year<current&&old&&old.archiveStatus!=='provisional')continue;
+    const model=buildYearWrap({items,history,year,today:end});
+    if(!model.totalLogs&&!old)continue;
+    // If a previous provisional snapshot contains more data than an incomplete local
+    // library, use it rather than losing the saved year on an offline device.
+    const snapshot=year<current&&old?.archiveStatus==='provisional'&&!model.totalLogs?old:model;
+    const archive=JSON.stringify({...snapshot,asOf:end,archiveStatus:year===current?'provisional':'final'});
+    if(archive!==saved[year]?.archive)result.push({year,archive});
+  }
+  return result;
+}
+export const visibleWrappedTypes = w=>w.typeCounts.filter(t=>!/game/i.test(t.label));
+// All drill-downs use the exact frozen dated rows behind the displayed recap.
+export const FULL_MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+export function wrapEntries(w,filter={}) {
+  const ids=Array.isArray(filter.titleIds)?new Set(filter.titleIds):null;
+  const categories=Array.isArray(filter.categories)?new Set(filter.categories):null;
+  const kinds=Array.isArray(filter.kinds)?new Set(filter.kinds):null;
+  const dates=Array.isArray(filter.dates)?new Set(filter.dates):null;
+  return (w.logs||[]).filter(r=>
+    (!filter.month||Number(r.date.slice(5,7))===Number(filter.month)) &&
+    (!filter.date||r.date===filter.date) && (!dates||dates.has(r.date)) && (!filter.start||r.date>=filter.start) &&
+    (!filter.end||r.date<=filter.end) && (!categories||categories.has(r.category)) &&
+    (!ids||ids.has(r.titleId)) && (!kinds||kinds.has(r.kind)));
+}
+export function groupWrapEntries(w,filter={}) {
+  const titles=new Map((w.titles||[]).map(t=>[t.id,t]));
+  const grouped=new Map();
+  for(const row of wrapEntries(w,filter)){
+    const id=row.titleId||[row.type,row.title].join('|');
+    if(!grouped.has(id))grouped.set(id,{id,title:titles.get(id)||{id,title:row.title||'Untitled',type:row.type,category:row.category,image:''},entries:[]});
+    grouped.get(id).entries.push(row);
+  }
+  return [...grouped.values()].sort((a,b)=>a.entries[0].date.localeCompare(b.entries[0].date)||a.title.title.localeCompare(b.title.title));
+}
+// Use distinct titles, not repeated episodes or inferred reading days, for taste.
+export function tasteBreakdowns(w) {
+  const titles=w.titles||[],result=[];
+  const screen=titles.filter(t=>['movie','tv'].includes(t.type));
+  function group(id,label,pool,values,note) {
+    const map=new Map();let known=0;
+    for(const t of pool){
+      const unique=new Map(list(values(t)).map(x=>text(x)).filter(Boolean).map(x=>[key(x),x]));
+      if(unique.size)known++;
+      for(const [k,label] of unique){
+        if(!map.has(k))map.set(k,{label,titleIds:[]});
+        map.get(k).titleIds.push(t.id);
+      }
+    }
+    const rows=[...map.values()].map(r=>({...r,count:r.titleIds.length})).sort((a,b)=>b.count-a.count||a.label.localeCompare(b.label));
+    if(rows.length)result.push({id,label,known,total:pool.length,note,rows});
+  }
+  for(const [type,label] of [['movie','Film genres'],['tv','TV genres'],['book','Book genres']]){
+    group(type+'-genres',label,titles.filter(t=>t.type===type),t=>t.genres,'Titles can have more than one genre.');
+  }
+  group('screen-decades','Release decades',screen,t=>/^\d{4}$/.test(t.releaseYear||'')?Math.floor(Number(t.releaseYear)/10)*10+'s':'','Original release decade of films and shows.');
+  let langNames;
+  try{langNames=new Intl.DisplayNames(['en'],{type:'language'});}catch{}
+  group('screen-languages','Original languages',screen,t=>{
+    const lang=text(t.language).toLowerCase();
+    if(!lang||lang==='und'||lang==='zxx')return '';
+    try{return langNames?.of(lang)||lang;}catch{return lang;}
+  },'Original screen language, not your audio or subtitle setting.');
+  group('cuisines','Restaurant categories',titles.filter(t=>t.type==='restaurant'),t=>t.cuisine,'From saved restaurant metadata.');
+  group('music-artists','Music artists',titles.filter(t=>['music','song','concert','artist'].includes(t.type)),t=>t.type==='artist'?t.title:t.artist,'Distinct logged music titles and artists.');
+  const repeatKinds=['movie-watched','restaurant-visit','recipe-tried','book-finished'];
+  const revisited=groupWrapEntries(w,{kinds:repeatKinds}).filter(g=>g.entries.length>1).sort((a,b)=>b.entries.length-a.entries.length||a.title.title.localeCompare(b.title.title));
+  if(revisited.length)result.push({id:'revisited',label:'Rewatched & revisited',note:'Repeat film watches, visits, recipes and completed reads. Episodes and inferred reading days are not counted here.',rows:revisited.map(g=>({label:g.title.title,count:g.entries.length,titleIds:[g.id],kinds:repeatKinds})),countsEntries:true});
+  return result;
+}
+// Year-end notes, phrased descriptively; each note can open its matching entries.
+export function yearStory(w) {
+  if(!w.totalLogs)return [];
+  const stories=[];
+  const peak=[...w.monthly].sort((a,b)=>b.total-a.total)[0];
+  const genre=w.screenGenres[0];
+  if(genre){
+    const ids=w.titles.filter(t=>['movie','tv'].includes(t.type)&&(t.genres||[]).some(g=>key(g)===key(genre.label))).map(t=>t.id);
+    stories.push({title:'Top screen genre',feature:genre.label,detail:genre.count+' distinct films and TV shows',filter:{titleIds:ids},kind:'genre',marker:String(genre.count)});
+  }
+  if(peak?.total){
+    const top=Object.entries(peak.types).sort((a,b)=>b[1]-a[1])[0];
+    stories.push({title:'Busiest month',feature:FULL_MONTHS[peak.index-1],detail:peak.total+' dated entries'+(top?' · '+top[0]+': '+top[1]:''),filter:{month:peak.index},kind:'month',marker:MONTHS[peak.index-1]});
+  }
+  const replay=new Map();
+  const kinds=['movie-watched','episode-watched','restaurant-visit','recipe-tried','youtube-completed','repeatable-log'];
+  const candidates=new Map(w.titles.map(t=>[t.id,t]));
+  for(const r of w.logs||[])if(kinds.includes(r.kind)){
+    const v=replay.get(r.titleId)||{n:0,title:candidates.get(r.titleId)?.title||r.title,type:r.type,id:r.titleId};v.n++;replay.set(r.titleId,v);
+  }
+  const repeated=[...replay.values()].sort((a,b)=>b.n-a.n)[0];
+  if(repeated?.n>1)stories.push({title:'Most logged title',feature:repeated.title,detail:repeated.n+' '+(repeated.type==='tv'?'episode logs':'dated entries'),filter:{titleIds:[repeated.id],kinds},kind:'repeat',marker:String(repeated.n)});
+  const dates=new Map();
+  for(const r of w.logs||[]){const d=dates.get(r.date)||{n:0,types:new Set()};d.n++;d.types.add(r.category);dates.set(r.date,d);}
+  const eclectic=[...dates.entries()].sort((a,b)=>b[1].types.size-a[1].types.size||b[1].n-a[1].n||a[0].localeCompare(b[0]))[0];
+  if(eclectic?.[1].types.size>1)stories.push({title:'Most varied day',feature:FULL_MONTHS[Number(eclectic[0].slice(5,7))-1]+' '+Number(eclectic[0].slice(8)),detail:eclectic[1].types.size+' types · '+[...eclectic[1].types].join(', '),filter:{date:eclectic[0]},kind:'day',marker:eclectic[0].slice(8),markerMonth:MONTHS[Number(eclectic[0].slice(5,7))-1]});
+  const ordered=[...dates.keys()].sort();let begin='',last='',streak=0,best={count:0};
+  for(const d of ordered){
+    if(!last||Date.parse(d)-Date.parse(last)!==86400000){begin=d;streak=0;}
+    streak++;last=d;
+    if(streak>best.count)best={start:begin,end:d,count:streak};
+  }
+  if(best.count>1)stories.push({title:'Longest streak',feature:best.count+' days',detail:'Consecutive dates with entries, including reading periods',filter:{start:best.start,end:best.end},kind:'streak',marker:String(best.count)});
+  const first=ordered[0],end=ordered.at(-1);
+  if(first&&end&&first!==end)stories.push({title:'First & last entries',feature:MONTHS[Number(first.slice(5,7))-1]+' '+Number(first.slice(8))+' – '+MONTHS[Number(end.slice(5,7))-1]+' '+Number(end.slice(8)),detail:[(w.logs||[]).find(r=>r.date===first)?.title,(w.logs||[]).filter(r=>r.date===end).at(-1)?.title].filter(Boolean).join(' / '),kind:'bookends',filter:{dates:[first,end]},start:first,end,marker:MONTHS[Number(first.slice(5,7))-1]});
+  return stories;
 }
