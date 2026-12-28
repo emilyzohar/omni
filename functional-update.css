@@ -90,3 +90,17 @@ dialog>.omni-consumption-notice{position:sticky;left:auto;bottom:0;transform:non
 .episode-check-button.is-checked svg{width:17px;height:17px;vertical-align:middle;}
 
 #tvMarkAllWatched[hidden]{display:none!important}
+
+/* Text-labelled repeat action is only used inside opened TV episode lists. */
+.episode-check-button.omni-episode-rewatch{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  width:auto;height:32px;min-width:0;padding:0 10px;border-radius:999px;
+  color:#202127!important;-webkit-text-fill-color:#202127!important;
+  font-size:.76rem;font-weight:700;white-space:nowrap;cursor:pointer;
+}
+.episode-check-button.omni-episode-rewatch svg{flex:none;width:15px;height:15px}
+.episode-check-button.omni-episode-rewatch:focus-visible{outline:2px solid #394970;outline-offset:2px}
+@media(max-width:620px){
+  .episode-row .episode-row-actions{flex-wrap:wrap}
+  .episode-check-button.omni-episode-rewatch{min-height:40px;height:40px;padding-inline:12px}
+}

@@ -1,3 +1,4 @@
+import {foodCategory} from './food-compat.js';
 // Annual Wrapped: pure, deterministic analytics and preference ranking.
 export const WRAP_VERSION = 1;
 export const QUIZ_TYPES = { movie:'Movies', book:'Books', tv:'TV shows', restaurant:'Restaurants' };
@@ -19,13 +20,11 @@ function source(item={}, record={}) {
   if(kind==='episode-watched'||kind==='series-watched') return 'tv';
   if(kind==='movie-watched') return 'movie';
   if(kind==='book-finished'||kind==='book-reading-day') return 'book';
-  if(kind==='restaurant-visit') return 'restaurant';
-  if(kind==='recipe-tried') return 'recipe';
+  const food=foodCategory(record,item);if(food)return food;
   if(kind==='class-attended') return 'class';
   if(kind==='reminder-completed') return 'reminder';
   const s=key(record.sourceType||item.sourceType||record.type||item.type);
   const sub=key(record.subcategory||item.subcategory);
-  if(s==='food' && ['restaurant','recipe'].includes(sub)) return sub;
   if(s==='game' && ['board game','video game'].includes(sub)) return sub.replace(' ','-');
   if(s==='music' && ['artist','song','concert'].includes(sub)) return sub;
   if(s==='event' && sub==='concert') return 'concert';

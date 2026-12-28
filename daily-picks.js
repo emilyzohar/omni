@@ -1,3 +1,4 @@
+import {foodCategory} from './food-compat.js';
 // Small pure helpers. Existing saved data is never deleted by category filtering.
 const norm=v=>String(v??'').trim().toLowerCase();
 const categories=new Set(['tv','movie','book','restaurant','recipe','youtube','workout','song','artist','concert','music']);
@@ -5,13 +6,11 @@ function category(row={}) {
   const type=norm(row.sourceType||row.type),sub=norm(row.subcategory||row.typeLabel);
   const kind=norm(row.kind);
   if (/game/.test(type)||/game/.test(kind))return '';
-  if(kind==='restaurant-visit')return 'restaurant';
-  if(kind==='recipe-tried')return 'recipe';
+  const food=foodCategory(row);if(food)return food;
   if(kind==='episode-watched'||kind==='series-watched')return 'tv';
   if(kind==='movie-watched')return 'movie';
   if(kind==='book-finished'||kind==='book-reading-day')return 'book';
   if(kind==='youtube-completed'||row.provider==='youtube')return 'youtube';
-  if(type==='food')return ['recipe','restaurant'].includes(sub)?sub:'';
   if(type==='event' && /concert/.test(sub))return 'concert';
   if(type==='music' && ['song','artist','concert'].includes(sub))return sub;
   return categories.has(type)?type:'';

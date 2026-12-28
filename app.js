@@ -1,3 +1,4 @@
+import {foodCategory,foodDisplayRow} from './food-compat.js';
 import {validPastDate,repeatIdentityKey,repeatTargets,repeatVerb,makeRepeatRecord,matchesRepeatTarget,recipeMatches,removeExactLog,restoreExactLog,selectedTVEpisodeTargets} from './repeat-logging.js';
 import { dailyDayKey, dailyIdentity, dailyVoteScore, dailyVote, chooseDaily, allowedItem, allowedLog } from './daily-picks.js';
 import { installWrapped } from './wrapped-ui.js';
@@ -1247,35 +1248,8 @@ function foodSubcategoryForSourceType(sourceType) {
   return FOOD_SUBCATEGORY_BY_SOURCE[sourceType] || '';
 }
 
-function normalizeFoodFamilyItem(item) {
-  if (!item) return false;
-  const sourceType = getSourceType(item);
-  if (!['food','restaurant','recipe'].includes(sourceType)) return false;
-  const subcategory = foodSubcategoryForSourceType(sourceType) || cleanTypeLabel(item.subcategory || '');
-  let changed = false;
-  if (item.type !== 'food') { item.type = 'food'; changed = true; }
-  if (item.typeLabel !== 'Food') { item.typeLabel = 'Food'; changed = true; }
-  if (subcategory && cleanTypeLabel(item.subcategory || '') !== subcategory) { item.subcategory = subcategory; changed = true; }
-  return changed;
-}
-
-function migrateSavedFoodClassification() {
-  let itemsChanged = false;
-  let historyChanged = false;
-  for (const item of state.items) if (normalizeFoodFamilyItem(item)) itemsChanged = true;
-  for (const entry of state.history) {
-    const source = entry.sourceItemId ? state.items.find(item => item.id === entry.sourceItemId) : null;
-    const sourceType = source ? getSourceType(source) : entry.sourceType || '';
-    if (!['food','restaurant','recipe'].includes(sourceType)) continue;
-    const subcategory = source ? (foodSubcategoryForSourceType(sourceType) || source.subcategory || '') : (foodSubcategoryForSourceType(sourceType) || entry.subcategory || '');
-    if (entry.type !== 'food') { entry.type = 'food'; historyChanged = true; }
-    if (entry.typeLabel !== 'Food') { entry.typeLabel = 'Food'; historyChanged = true; }
-    if (subcategory && cleanTypeLabel(entry.subcategory || '') !== cleanTypeLabel(subcategory)) { entry.subcategory = cleanTypeLabel(subcategory); historyChanged = true; }
-  }
-  if (itemsChanged) saveItems();
-  if (historyChanged) saveHistory();
-}
-
+// Food compatibility is a read-time projection. Do not rewrite stored labels,
+ // dates, categories or IDs as a side effect of opening the app.
 function migrateSavedMusicClassification() {
   let itemsChanged = false;
   let historyChanged = false;
@@ -1476,6 +1450,7 @@ function annotateRepeatedHistoryRecords() {
 function migrateDuplicateLibraryItems() {
   const groups = new Map();
   for (const item of state.items) {
+    if(foodCategory(item))continue; // same-title food rows may represent separate historical dates
     const key = canonicalLibraryIdentity(item);
     if (!key) continue;
     if (!groups.has(key)) groups.set(key, []);
@@ -1563,7 +1538,6 @@ function scheduleAnnualArchive() {
 
 function init() {
   migrateSavedMusicClassification();
-  migrateSavedFoodClassification();
   migrateDuplicateLibraryItems();
   migrateCustomTypesFromLibrary();
   migrateCustomTypeActionCategories();
@@ -8019,7 +7993,7 @@ async function renderTVDetails(item) {
       <div class="episode-row-actions">
         <span class="watched-label">${isLogged ? 'WATCHED' : ep.episode_number === episodeNumber ? 'NEXT' : ''}</span>
         ${inlineEpisodeRatingMarkup(item, seasonNumber, ep.episode_number)}
-        <button class="episode-check-button${isLogged ? ' is-checked' : ''}" type="button" data-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="${isLogged ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${isLogged ? 'Log rewatch or manage history' : 'Mark watched'}">${isLogged?repeatIcon:'✓'}</button>
+        <button class="episode-check-button${isLogged ? ' is-checked omni-episode-rewatch' : ''}" type="button" data-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="${isLogged ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${isLogged ? 'Log rewatch or manage history' : 'Mark watched'}">${isLogged?repeatIcon+'<span>Rewatch</span>':'✓'}</button>
         <button class="detail-arrow-button" type="button" data-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="Open episode ${ep.episode_number}">→</button>
       </div>
     </div>`;
@@ -8061,7 +8035,7 @@ async function renderTVSeasonDetail(item, seasonNumber) {
         <div class="episode-row-actions">
           <span class="watched-label">${isLogged ? 'WATCHED' : isNext ? 'NEXT' : ''}</span>
           ${inlineEpisodeRatingMarkup(item, seasonNumber, ep.episode_number)}
-        <button class="episode-check-button${isLogged ? ' is-checked' : ''}" type="button" data-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="${isLogged ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${isLogged ? 'Log rewatch or manage history' : 'Mark watched'}">${isLogged?repeatIcon:'✓'}</button>
+        <button class="episode-check-button${isLogged ? ' is-checked omni-episode-rewatch' : ''}" type="button" data-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="${isLogged ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${isLogged ? 'Log rewatch or manage history' : 'Mark watched'}">${isLogged?repeatIcon+'<span>Rewatch</span>':'✓'}</button>
           <button class="detail-arrow-button" type="button" data-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}" aria-label="Open episode ${ep.episode_number}">→</button>
         </div>
       </div>`;
@@ -8110,7 +8084,7 @@ async function renderTVEpisodeDetail(item, seasonNumber, episodeNumber) {
         overview: episode.overview || ''
       })}
       <div class="detail-actions">
-        <button class="primary-button" type="button" data-check-tv-episode="${episodeNumber}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}">${isTVEpisodeLogged(item, seasonNumber, episodeNumber) ? 'Log rewatch / history' : '✓ Mark watched'}</button>
+        <button class="primary-button" type="button" data-check-tv-episode="${episodeNumber}" data-tv-season-number="${seasonNumber}" data-item-id="${item.id}">${isTVEpisodeLogged(item, seasonNumber, episodeNumber) ? 'Log rewatch' : '✓ Mark watched'}</button>
       </div>
       ${credits.length ? `<section class="detail-section"><h3>People</h3><p>${escapeHtml(credits.join(' · '))}</p></section>` : ''}
     `;
@@ -9442,7 +9416,7 @@ function getCalendarEntries(options = {}) {
       if (['event', 'concert'].includes(sourceType) && item.queueCalendarScheduled === true && item.calendarTracked !== true) return false;
       return true;
     })
-    .map(item => ({
+    .map(item => foodDisplayRow({
       id: `item:${item.id}`,
       sourceItemId: item.id,
       type: item.type,
@@ -9457,7 +9431,7 @@ function getCalendarEntries(options = {}) {
       image: item.image || '',
       provider: item.provider || getSourceType(item),
       createdAt: item.createdAt || item.updatedAt || ''
-    }));
+    },item));
 
   const bookRanges = state.items
     .filter(item => getSourceType(item) === 'book' && (!respectVisibility || !item.calendarHidden))
@@ -9479,10 +9453,10 @@ function getCalendarEntries(options = {}) {
     return true;
   }).map(entry => {
     const source = entry.sourceItemId ? findItem(entry.sourceItemId) : null;
-    return {
+    return foodDisplayRow({
       ...entry,
       subcategory: entry.subcategory || source?.subcategory || ''
-    };
+    },source);
   });
 
   return [...savedItems, ...historyEntries, ...bookRanges, ...activityRanges]
@@ -14328,7 +14302,7 @@ async function renderDiscoverTVDetail(key, requestedSeason = null) {
       <div class="episode-row-actions">
         <span class="watched-label">${watched ? 'WATCHED' : ''}</span>
         ${existing ? inlineEpisodeRatingMarkup(existing, seasonNumber, ep.episode_number) : ''}
-        <button class="episode-check-button${watched ? ' is-checked' : ''}" type="button" data-discover-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}" aria-label="${watched ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${watched ? 'Log rewatch or manage history' : 'Mark watched'}">${watched?repeatIcon:'✓'}</button>
+        <button class="episode-check-button${watched ? ' is-checked omni-episode-rewatch' : ''}" type="button" data-discover-check-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}" aria-label="${watched ? `Mark episode ${ep.episode_number} watched again or manage history` : `Mark episode ${ep.episode_number} watched`}" title="${watched ? 'Log rewatch or manage history' : 'Mark watched'}">${watched?repeatIcon+'<span>Rewatch</span>':'✓'}</button>
         <button class="detail-arrow-button" type="button" data-discover-tv-episode="${ep.episode_number}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}" aria-label="Open episode ${ep.episode_number}">→</button>
       </div>
     </div>`;
@@ -14394,7 +14368,7 @@ async function renderDiscoverTVEpisodeDetail(key, seasonNumber, episodeNumber) {
     })}
     <div class="detail-actions">
       ${existing ? inlineEpisodeRatingMarkup(existing, seasonNumber, episodeNumber) : ''}
-      <button class="primary-button${watched ? ' is-complete' : ''}" type="button" data-discover-check-tv-episode="${episodeNumber}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}">${watched ? 'Log rewatch / history' : '✓ Mark watched'}</button>
+      <button class="primary-button${watched ? ' is-complete' : ''}" type="button" data-discover-check-tv-episode="${episodeNumber}" data-tv-season-number="${seasonNumber}" data-discover-key="${escapeAttr(key)}">${watched ? 'Log rewatch' : '✓ Mark watched'}</button>
     </div>`;
   await appendSocialFollowerContext(result, () => state.openDiscoverKey === key && Boolean(els.detailModal?.open));
 }
@@ -15312,9 +15286,15 @@ function resetCalendarRowSettings() {
 function getRecognizedTypes() {
   const types = new Map();
   Object.keys(TYPE_LABELS).filter(type => ['movie','tv','book','music','food','workout'].includes(type)).forEach(type => types.set(type, getTypeLabel(type)));
-  state.items.filter(item => allowedItem(item) && getQueueStatus(item) !== 'tbr').forEach(item => types.set(item.type, getItemTypeLabel(item)));
+  state.items.filter(item => allowedItem(item) && getQueueStatus(item) !== 'tbr').forEach(item => {
+    const display=foodDisplayRow(item);types.set(display.type,getItemTypeLabel(item));
+  });
   state.history.forEach(entry => {
-    if (entry.type && allowedLog(entry, findItem(entry.sourceItemId))) types.set(entry.type, entry.typeLabel || getTypeLabel(entry.type));
+    const source=findItem(entry.sourceItemId);
+    if(allowedLog(entry,source)){
+      const display=foodDisplayRow(entry,source);
+      if(display.type)types.set(display.type,display.typeLabel||getTypeLabel(display.type));
+    }
   });
   return [...types.entries()]
     .map(([type, label]) => ({ type, label }))
@@ -16030,7 +16010,7 @@ function normalizeLibraryPrefs(value) {
 
 function isCoreLibraryGroupKey(key) {
   const normalized = slugifyType(key).replace(/s$/, '');
-  return ['tv','movie','book','music'].includes(normalized);
+  return ['tv','movie','book','music','food'].includes(normalized);
 }
 
 function libraryAvailableTypeGroups() {
@@ -16683,6 +16663,7 @@ function libraryProgressText(item) {
 // ---------------------------
 function getSourceType(item) {
   if (!item) return 'other';
+  const legacyFood=foodCategory(item);if(legacyFood)return legacyFood;
   if (item.sourceType) return item.sourceType;
   if (item.provider === 'youtube' || item.type === 'workout') return 'youtube';
   if (item.provider === 'ticketmaster') return 'event';
@@ -16738,6 +16719,7 @@ function isBuiltInType(type) {
 }
 
 function getItemTypeLabel(item) {
+  if(foodCategory(item))return 'Food';
   const label = item?.typeLabel || getTypeLabel(item?.type);
   // Goodreads v104 created books with the display label "Books" while older
   // Omni book items commonly use "Book". They are the same source type and
@@ -16774,6 +16756,7 @@ function registerCustomType(type, label, actionCategory = '') {
 }
 
 function libraryTypeGroupKey(item) {
+  if(foodCategory(item))return 'food';
   if (getSourceType(item) === 'book') return 'book';
   return slugifyType(getItemTypeLabel(item));
 }
@@ -20696,10 +20679,13 @@ function setConsumptionMessage(message,error=false){
 }
 function openConsumptionManager(item,preferred=null,date=todayString()){
   if(!item)return;
-  const targets=repeatTargets(item,repeatHistoryForItem(item.id),getSourceType(item));if(!targets.length)return;
+  const type=getSourceType(item),allTargets=repeatTargets(item,repeatHistoryForItem(item.id),type);
+  if(!allTargets.length)return;
+  const selectedEpisode=type==='tv'?allTargets.find(t=>t.key===preferred):null;
+  const targets=selectedEpisode?[selectedEpisode]:allTargets;
   const modal=ensureConsumptionModal();consumptionContext={itemId:item.id};
-  $('#consumptionTitle').textContent=item.title;
-  $('#consumptionHint').textContent=getSourceType(item)==='tv'?'Choose the individual episode you watched again.':'Add another dated log without changing your original activity or progress.';
+  $('#consumptionTitle').textContent=type==='tv'&&targets.length===1?item.title+' · '+targets[0].label:item.title;
+  $('#consumptionHint').textContent=type==='tv'?(targets.length===1?'Choose the date you watched this episode again.':'Choose the individual episode you watched again.'):'Add another dated log without changing your original activity or progress.';
   const select=$('#consumptionTarget');select.innerHTML=targets.map(t=>'<option value="'+escapeAttr(t.key)+'">'+escapeHtml(t.label)+'</option>').join('');
   if(preferred&&targets.some(t=>t.key===preferred))select.value=preferred;
   $('#consumptionTargetField').hidden=targets.length===1;
@@ -20742,7 +20728,7 @@ async function undoOriginalConsumption(){
 }
 function refreshAfterConsumption(itemId){
   annotateRepeatedHistoryRecords();saveHistory();saveItems();renderAll();
-  if(els.detailModal?.open&&state.openDetailId===itemId&&els.detailBody?.querySelector('.detail-hero')){const item=findItem(itemId);if(item)appendLibraryRepeatSummary(item);}
+  if(els.detailModal?.open&&state.openDetailId===itemId&&els.detailBody?.querySelector('.detail-hero')&&!els.detailBody.querySelector('.detail-back-button[data-tv-season]')){const item=findItem(itemId);if(item)appendLibraryRepeatSummary(item);}
   if($('#omniConsumptionModal')?.open&&consumptionContext?.itemId===itemId)refreshConsumptionRows();
 }
 function saveConsumptionLog(item,target,date,overrides={}){
@@ -20971,7 +20957,7 @@ async function dailyPool(type,date) {
   const batch=1+Math.floor(Date.parse(date+'T00:00:00Z')/86400000)%12;
   const settings=state.settings, own=state.items.filter(allowedItem);
   const expand = async tasks => (await Promise.allSettled(tasks)).flatMap(x=>x.status==='fulfilled'?(Array.isArray(x.value)?x.value:x.value?.results||[]):[]);
-  if(type==='recipe') return own.filter(i=>i.sourceType==='recipe'||(i.type==='food'&&String(i.subcategory).toLowerCase()==='recipe')).map(i=>({...i,sourceType:'recipe',providerId:i.id,dailyItemId:i.id}));
+  if(type==='recipe') return own.filter(i=>getSourceType(i)==='recipe').map(i=>({...i,sourceType:'recipe',providerId:i.id,dailyItemId:i.id}));
   if(type==='movie'||type==='tv') {
     const seeds=discoverForYouSeeds(type,batch,4);
     return expand([TrackerAPI.getTMDBDiscover(type,batch,settings,{sortBy:'popularity.desc',minVotes:25}),TrackerAPI.getTrending(type,settings),...seeds.map(seed=>TrackerAPI.getTMDBRecommendations(type,seed.providerId,settings,1).then(results=>results.map(r=>({...r,_discoverBoost:8,_discoverRelatedLibraryItems:[discoverRelationEvidence(seed)]}))))]);
